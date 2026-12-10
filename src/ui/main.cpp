@@ -1,11 +1,15 @@
-// AXON — SDL2 + OpenGL + ImGui frontend.
+// AXON — SDL2 + OpenGL + ImGui Frontend with Gemini DAW Design System
 // The audio engine (axon.h) is realtime-safe and lock-free; this file only
 // ever touches it through queueLiveNote/setFx/publish. Editing works on a
 // local Snapshot copy that is published atomically after each change.
+//
+// Architecture: 4-View DAW (Arranger, Piano Roll, Drum Sequencer, Synth Lab)
+// Design System: fl_theme.h + fl_layout.h (Gemini DAW canonical port)
 
 #include <SDL.h>
 #include <SDL_opengl.h>
 
+#define IMGUI_DEFINE_MATH_OPERATORS
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl2.h"
@@ -15,8 +19,36 @@
 #include "vst3_host.h"
 #include "vst_instrument.h"
 #include "fl_layout.h"
+#include "fl_theme.h"
 
 namespace fl = axon::gemini;
+using namespace axon::gemini::theme;
+using fl::ToggleStyle;
+using fl::ButtonVariant;
+using fl::FaderOrientation;
+using fl::MeterBallistics;
+using fl::PanelVariant;
+using fl::Elevation;
+using fl::StepVelocity;
+using fl::CommandItem;
+using fl::knob;
+using fl::fader;
+using fl::button;
+using fl::smallButton;
+using fl::toggle;
+using fl::meter;
+using fl::meterH;
+using fl::slider;
+using fl::combo;
+using fl::textInput;
+using fl::tabBar;
+using fl::beginPanel;
+using fl::endPanel;
+using fl::stepButton;
+using fl::pianoKey;
+using fl::waveformDisplay;
+using fl::colorPicker;
+using fl::sectionHeader;
 
 #include <algorithm>
 #include <chrono>
@@ -29,11 +61,14 @@ namespace fl = axon::gemini;
 #include <map>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace axon;
 
-// ------------------------------------------------------------------ helpers ---
+// ============================================================================
+// HELPERS
+// ============================================================================
 
 static std::string noteName(int midi) {
     static const char* names[12] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
@@ -88,7 +123,9 @@ static bool startsWith(const std::string& s, const char* p) {
     return s.rfind(p, 0) == 0;
 }
 
-// ---------------------------------------------------------------------- app ---
+// ============================================================================
+// APP STATE
+// ============================================================================
 
 struct App {
     Engine engine;
@@ -109,11 +146,7 @@ struct App {
     std::vector<vst3::PluginInfo> vstPlugins;
     int fxKind[kMaxChannels][kMaxFxSlots] = {};
 
-    // step painting
-    bool painting = false;
-    bool paintValue = true;
-
-    // piano widget / computer keyboard
+    // Piano / computer keyboard
     int heldPianoNote = -1;
     std::map<int, int> heldComputerNotes;   // scancode -> midi
 
@@ -122,9 +155,43 @@ struct App {
     std::mutex resizeMutex;
     std::map<int, std::pair<int, int>> pendingResizes;
 
-    // fallback dummy audio thread (when ALSA unavailable)
+    // Fallback dummy audio thread
     std::thread fallbackThread;
     std::atomic<bool> fallbackRunning { false };
+
+    // UI State
+    enum class View { Arranger, PianoRoll, DrumSequencer, SynthLab } currentView = View::Arranger;
+    bool showMixer = true;
+    bool showBrowser = false;
+    bool songMode = true;          // F10: Song mode vs Pattern mode
+    bool loopEnabled = true;
+    bool metronomeEnabled = false;
+
+    // Arranger state
+    float arrangerZoomStart = 0.0f;
+    float arrangerZoomEnd = 1.0f;
+    float arrangerPlayhead = 0.0f;
+    float arrangerLoopStart = 0.0f;
+    float arrangerLoopEnd = 1.0f;
+    float arrangerSelStart = -1.0f;
+    float arrangerSelEnd = -1.0f;
+
+    // Piano Roll state
+    int pianoRollNoteDuration = 4;  // 16th notes
+    bool pianoRollScaleHighlight = true;
+    std::string pianoRollKey = "D";
+    std::string pianoRollScale = "minor";
+
+    // Drum Sequencer state
+    int drumSteps = 16;
+    std::string drumAiPrompt = "";
+
+    // Synth Lab state
+    std::string synthAiPrompt = "";
+
+    // Command palette
+    bool showCommandPalette = false;
+    int commandPaletteSelection = -1;
 
     void publish() { engine.publish(std::make_shared<Snapshot>(song)); }
 
@@ -133,7 +200,6 @@ struct App {
     bool startAudio(std::string& err) {
         engine.prepare(48000.0, 512);
         if (audio.start(engine, 48000.0, 256, 4, "", err)) return true;
-        // Fallback: software pump thread so transport/UI still work silently.
         fallbackRunning.store(true);
         fallbackThread = std::thread([this] {
             std::vector<float> l(256), r(256);
@@ -217,7 +283,7 @@ struct App {
         for (int ch : keys) closeVstEditor(ch);
     }
 
-    // ------------------------------------------------------------ project ---
+    // ------------------------------------------------------------ Project I/O ---
 
     bool saveProject(const std::string& path, std::string& err) {
         std::ofstream f(path);
@@ -406,7 +472,7 @@ struct App {
                     break;
                 }
             }
-            engine.channel(ch) = cfg.cs;   // loadXxx may have touched fields
+            engine.channel(ch) = cfg.cs;
             for (int s = 0; s < kMaxFxSlots; ++s)
                 engine.setFx(ch, s, (FxKind) fxKind[ch][s], cfg.cs.fx[(size_t) s]);
             auto st = vstStates.find(ch);
@@ -424,10 +490,8 @@ struct App {
 
     double exportSeconds() const {
         int bars = 0;
-        for (const auto& c : song.playlist) bars = std::max(bars, (int) c.startBar + (int) c.lengthBars);
-        if (bars <= 0) {
-            bars = std::max(1, song.loopBars);
-        }
+        for (const auto& c : song.playlist) bars = std::max(bars, (int) c.startBar + c.lengthBars);
+        if (bars <= 0) bars = std::max(1, song.loopBars);
         const double sec = bars * 4.0 * 60.0 / std::max(song.bpm, 1.0);
         return std::clamp(sec, 1.0, 3600.0);
     }
@@ -446,130 +510,15 @@ struct App {
     }
 };
 
-// ------------------------------------------------------------------ styling ---
+// ============================================================================
+// CONSTANTS
+// ============================================================================
 
 static const ImU32 kChanColors[kMaxChannels] = {
-    0xFFE5484D, 0xFFFF8A3D, 0xFFFFC53D, 0xFF46A758, 0xFF30A46C, 0xFF00A36C,
-    0xFF12A594, 0xFF00B4D8, 0xFF0090FF, 0xFF3E63DD, 0xFF6E56CF, 0xFF9E8CF2,
-    0xFFD93D82, 0xFFE93D82, 0xFFEC5D8F, 0xFFE54476, 0xFF8E4EC6, 0xFFB9A6EB,
-    0xFF5B5BD6, 0xFF4F7DF0, 0xFF2FA8A0, 0xFF6FCF97, 0xFFB5CC18, 0xFFD9C021,
-    0xFFD92D20, 0xFFF79009, 0xFFFDBA74, 0xFFFDA29B, 0xFF84CAFF, 0xFFAAE3F5,
-    0xFFB8F1CC, 0xFFF5D0FE,
+    0xFFF43F5E, 0xFFFB923C, 0xFFFACC15, 0xFF34D399, 0xFF22D3EE, 0xFF38BDF8,
+    0xFF818CF8, 0xFFC084FC, 0xFFEC4899, 0xFFF472B6, 0xFF60A5FA, 0xFF34D399,
+    0xFFA78BFA, 0xFF5EEAD4, 0xFFFDE047, 0xFFFB7185
 };
-
-static void setupStyle() {
-    ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 6.0f;
-    s.ChildRounding = 6.0f;
-    s.FrameRounding = 4.0f;
-    s.PopupRounding = 6.0f;
-    s.GrabRounding = 4.0f;
-    s.TabRounding = 4.0f;
-    s.ItemSpacing = ImVec2(6, 5);
-    s.FramePadding = ImVec2(6, 4);
-
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.06f, 0.07f, 1.0f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.075f, 0.08f, 0.095f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.20f, 0.21f, 0.25f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.075f, 0.09f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.09f, 0.10f, 0.12f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.14f, 0.15f, 0.18f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.20f, 0.22f, 0.27f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.10f, 0.55f, 0.52f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(0.12f, 0.30f, 0.28f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.16f, 0.38f, 0.35f, 1.0f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.10f, 0.55f, 0.52f, 1.0f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.15f, 0.80f, 0.74f, 1.0f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.45f, 0.95f, 0.90f, 1.0f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.15f, 0.85f, 0.78f, 1.0f);
-    c[ImGuiCol_Border] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_Text] = ImVec4(0.88f, 0.89f, 0.91f, 1.0f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.45f, 0.47f, 0.52f, 1.0f);
-    c[ImGuiCol_Separator] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.07f, 0.075f, 0.09f, 1.0f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.20f, 0.21f, 0.25f, 1.0f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.26f, 0.27f, 0.32f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.08f, 0.085f, 0.10f, 0.98f);
-}
-static void setFLStyle() {
-    ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 6.0f;
-    s.ChildRounding = 6.0f;
-    s.FrameRounding = 4.0f;
-    s.PopupRounding = 6.0f;
-    s.GrabRounding = 4.0f;
-    s.TabRounding = 4.0f;
-    s.ItemSpacing = ImVec2(6, 5);
-    s.FramePadding = ImVec2(6, 4);
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.06f, 0.07f, 1.0f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.075f, 0.08f, 0.095f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.20f, 0.21f, 0.25f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.075f, 0.09f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.09f, 0.10f, 0.12f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.20f, 0.25f, 0.27f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(0.12f, 0.30f, 0.28f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.16f, 0.38f, 0.35f, 1.0f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.10f, 0.55f, 0.52f, 1.0f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.95f, 0.45f, 0.15f, 1.0f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(1.0f, 0.65f, 0.15f, 1.0f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.15f, 0.85f, 0.78f, 1.0f);
-    c[ImGuiCol_Border] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_Text] = ImVec4(0.95f, 0.95f, 0.97f, 1.0f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.50f, 0.55f, 1.0f);
-    c[ImGuiCol_Separator] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.08f, 0.08f, 0.09f, 1.0f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.20f, 0.21f, 0.25f, 1.0f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.26f, 0.27f, 0.32f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.10f, 0.10f, 0.12f, 0.98f);
-}
-
-static void restoreAXONStyle() {
-    ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding = 6.0f;
-    s.ChildRounding = 6.0f;
-    s.FrameRounding = 4.0f;
-    s.PopupRounding = 6.0f;
-    s.GrabRounding = 4.0f;
-    s.TabRounding = 4.0f;
-    s.ItemSpacing = ImVec2(6, 5);
-    s.FramePadding = ImVec2(6, 4);
-    ImVec4* c = s.Colors;
-    c[ImGuiCol_WindowBg] = ImVec4(0.055f, 0.06f, 0.07f, 1.0f);
-    c[ImGuiCol_ChildBg] = ImVec4(0.075f, 0.08f, 0.095f, 1.0f);
-    c[ImGuiCol_FrameBg] = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
-    c[ImGuiCol_FrameBgHovered] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_FrameBgActive] = ImVec4(0.20f, 0.21f, 0.25f, 1.0f);
-    c[ImGuiCol_TitleBg] = ImVec4(0.07f, 0.075f, 0.09f, 1.0f);
-    c[ImGuiCol_TitleBgActive] = ImVec4(0.09f, 0.10f, 0.12f, 1.0f);
-    c[ImGuiCol_Button] = ImVec4(0.14f, 0.15f, 0.18f, 1.0f);
-    c[ImGuiCol_ButtonHovered] = ImVec4(0.20f, 0.22f, 0.27f, 1.0f);
-    c[ImGuiCol_ButtonActive] = ImVec4(0.10f, 0.55f, 0.52f, 1.0f);
-    c[ImGuiCol_Header] = ImVec4(0.12f, 0.30f, 0.28f, 1.0f);
-    c[ImGuiCol_HeaderHovered] = ImVec4(0.16f, 0.38f, 0.35f, 1.0f);
-    c[ImGuiCol_HeaderActive] = ImVec4(0.10f, 0.55f, 0.52f, 1.0f);
-    c[ImGuiCol_SliderGrab] = ImVec4(0.15f, 0.80f, 0.74f, 1.0f);
-    c[ImGuiCol_SliderGrabActive] = ImVec4(0.45f, 0.95f, 0.90f, 1.0f);
-    c[ImGuiCol_CheckMark] = ImVec4(0.15f, 0.85f, 0.78f, 1.0f);
-    c[ImGuiCol_Border] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_Text] = ImVec4(0.88f, 0.89f, 0.91f, 1.0f);
-    c[ImGuiCol_TextDisabled] = ImVec4(0.45f, 0.47f, 0.52f, 1.0f);
-    c[ImGuiCol_Separator] = ImVec4(0.16f, 0.17f, 0.20f, 1.0f);
-    c[ImGuiCol_ScrollbarBg] = ImVec4(0.07f, 0.075f, 0.09f, 1.0f);
-    c[ImGuiCol_ScrollbarGrab] = ImVec4(0.20f, 0.21f, 0.25f, 1.0f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.26f, 0.27f, 0.32f, 1.0f);
-    c[ImGuiCol_PopupBg] = ImVec4(0.08f, 0.085f, 0.10f, 0.98f);
-}
-
-
-// ---------------------------------------------------------------------- UI ---
 
 static const char* kKindNames[] = { "Synth NEURON-X", "Drums", "Sampler", "VST3" };
 static const char* kFxNames[] = { "Filter", "Drive", "Chorus", "Delay", "Reverb", "Comp" };
@@ -582,819 +531,1056 @@ static const char* kFxLabels[6][4] = {
     { "Thresh", "Ratio", "Attack", "Release" },
 };
 
-struct UiState {
-    int pianoRollLen = 2;
-    bool showMixer = true;
-    bool flLayout = true;          // default: FL-style workspace
-    bool showPlaylist = true;      // F5
-    bool showChannelRack = true;   // F6
-    bool showPianoRoll = true;     // F7
-    bool showBrowser = true;       // F8
-    bool songMode = true;          // F10 Song mode vs Pattern mode
-};
+// ============================================================================
+// VIEW: ARRANGER (F5) — Playlist/Timeline, Track Lanes, Clips, Automation
+// ============================================================================
 
-static void channelRack(App& app, bool& dirty) {
-    ImGui::TextUnformatted("CHANNEL RACK");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("-##chcount")) {
-        app.engine.setChannelCount(std::max(1, app.engine.channelCount() - 1));
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("+##chcount")) {
-        app.engine.setChannelCount(std::min(kMaxChannels, app.engine.channelCount() + 1));
-    }
-    ImGui::SameLine();
-    ImGui::Text("%d ch", app.engine.channelCount());
-
-    const int n = app.engine.channelCount();
+static void drawArrangerView(App& app) {
     const float availW = ImGui::GetContentRegionAvail().x;
-    const float rowH = 27.0f;
-    for (int ch = 0; ch < n; ++ch) {
-        ChannelState& cs = app.engine.channel(ch);
-        const bool sel = ch == app.selectedChannel;
-        ImGui::PushID(ch);
-        if (sel) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.20f, 0.24f, 1.0f));
-        }
-        const float btnW = std::max(120.0f, availW * 0.20f);
-        char label[96];
-        std::snprintf(label, sizeof(label), "%d %s", ch + 1, cs.name.c_str());
-        if (ImGui::Button(label, ImVec2(sel ? btnW : btnW, rowH))) app.selectedChannel = ch;
-        if (sel) ImGui::PopStyleColor();
+    const float availH = ImGui::GetContentRegionAvail().y;
+    const int totalSteps = app.song.loopBars * 16;
+    const float trackHeaderW = 280.0f;
 
-        // channel color dot
-        ImVec2 dotPos = ImGui::GetItemRectMin();
-        ImGui::GetWindowDrawList()->AddCircleFilled(
-            ImVec2(dotPos.x + 7, dotPos.y + rowH * 0.5f), 4.0f, kChanColors[ch]);
+    // Track headers + timeline
+    ImGui::BeginChild("##arranger_header", ImVec2(availW, 40), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
 
-        ImGui::SameLine();
-        const char* modeName = cs.mode == ChannelMode::Steps ? "Steps" : "Notes";
-        if (ImGui::SmallButton(modeName)) {
-            cs.mode = cs.mode == ChannelMode::Steps ? ChannelMode::Notes : ChannelMode::Steps;
-            app.selectedChannel = ch;
-        }
-        ImGui::SameLine();
-        ImGui::TextUnformatted(kKindNames[(int) cs.kind]);
-        ImGui::SameLine();
-        if (ImGui::SmallButton(cs.mute ? "M*" : "M")) { cs.mute = !cs.mute; }
-        ImGui::SameLine();
-        if (ImGui::SmallButton(cs.solo ? "S*" : "S")) { cs.solo = !cs.solo; }
-        ImGui::SameLine();
-        const float peak = app.engine.channelMeter(ch).peak.load(std::memory_order_relaxed);
-        const float w = std::clamp(std::log10f(std::max(peak, 1e-5f)) * 0.2f + 1.0f, 0.0f, 1.0f);
-        ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::ColorConvertU32ToFloat4(kChanColors[ch]));
-        char meterLabel[32];
-        std::snprintf(meterLabel, sizeof(meterLabel), "##m%d", ch);
-        ImGui::ProgressBar(w, ImVec2(std::max(40.f, availW * 0.08f), rowH * 0.55f), meterLabel);
-        ImGui::PopStyleColor();
-        ImGui::PopID();
-        (void) dirty;
-    }
-}
+    ImGui::TextColored(toVec4(ACCENT_CYAN), "ARRANGER");
+    ImGui::SameLine(0, SPACE_3);
 
-static void stepSequencer(App& app, int curStep) {
-    const int p = std::clamp(app.selectedPattern, 0, kMaxPatterns - 1);
-    PatternData& pat = app.song.patterns[(size_t) p];
-    const int len = std::clamp(pat.length, 16, kMaxSteps);
+    // Timeline ruler
+    ImVec2 rulerPos = ImGui::GetCursorScreenPos();
+    ImVec2 rulerSize(availW - trackHeaderW - 20, 32);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(rulerPos, rulerPos + rulerSize, BG_ELEVATED_3, RADIUS_2);
+    dl->AddRect(rulerPos, rulerPos + rulerSize, BORDER, RADIUS_2, 0, 1.0f);
 
-    ImGui::Text("STEP SEQUENCER  ·  Pattern %d", p + 1);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("<##patprev")) app.selectedPattern = std::max(0, app.selectedPattern - 1);
-    ImGui::SameLine();
-    if (ImGui::SmallButton(">##patnext")) app.selectedPattern = std::min(app.song.patternCount - 1, app.selectedPattern + 1);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("+Pat")) {
-        if (app.song.patternCount < kMaxPatterns) {
-            app.song.patterns[(size_t) app.song.patternCount] = app.song.patterns[(size_t) std::clamp(app.selectedPattern, 0, kMaxPatterns - 1)];
-            app.song.patternCount++;
+    // Bar markers
+    for (int bar = 0; bar < app.song.loopBars; ++bar) {
+        float x = rulerPos.x + rulerSize.x * (float)bar / app.song.loopBars;
+        dl->AddLine(ImVec2(x, rulerPos.y), ImVec2(x, rulerPos.y + rulerSize.y), BORDER_DIM, 1.0f);
+        dl->AddText(ImVec2(x + 4, rulerPos.y + 2), TEXT_DIM, std::to_string(bar + 1).c_str());
+        // Beat subdivisions
+        for (int beat = 1; beat < 4; ++beat) {
+            float bx = x + rulerSize.x * beat / (4.0f * app.song.loopBars);
+            dl->AddLine(ImVec2(bx, rulerPos.y + rulerSize.y * 0.5f), ImVec2(bx, rulerPos.y + rulerSize.y), BORDER, 0.5f);
         }
     }
-    ImGui::SameLine();
-    int lenVal = pat.length;
-    ImGui::SetNextItemWidth(70);
-    if (ImGui::InputInt("steps", &lenVal)) {
-        pat.length = std::clamp(lenVal, 16, kMaxSteps);
-        app.publish();
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled("click/drag paint · right-click clear · wheel = pitch");
 
-    const float availW = ImGui::GetContentRegionAvail().x;
-    const float cellW = std::max(18.0f, (availW - 130.0f) / (float) len);
-    const float cellH = 24.0f;
-    ImGuiIO& io = ImGui::GetIO();
+    // Loop brace
+    float lx1 = rulerPos.x + rulerSize.x * app.arrangerLoopStart;
+    float lx2 = rulerPos.x + rulerSize.x * app.arrangerLoopEnd;
+    dl->AddLine(ImVec2(lx1, rulerPos.y), ImVec2(lx1, rulerPos.y + 6), ACCENT_AMBER, 2.0f);
+    dl->AddLine(ImVec2(lx2, rulerPos.y), ImVec2(lx2, rulerPos.y + 6), ACCENT_AMBER, 2.0f);
+    dl->AddLine(ImVec2(lx1, rulerPos.y + 6), ImVec2(lx2, rulerPos.y + 6), ACCENT_AMBER, 2.0f);
+
+    // Playhead
+    float phx = rulerPos.x + rulerSize.x * app.arrangerPlayhead;
+    dl->AddLine(ImVec2(phx, rulerPos.y), ImVec2(phx, rulerPos.y + rulerSize.y), ACCENT_ROSE, 2.0f);
+    dl->AddTriangleFilled(ImVec2(phx, rulerPos.y), ImVec2(phx - 4, rulerPos.y + 8), ImVec2(phx + 4, rulerPos.y + 8), ACCENT_ROSE);
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
+    // Main arranger grid
+    ImGui::BeginChild("##arranger_grid", ImVec2(availW, availH - 46), ImGuiChildFlags_None);
+
+    // Track headers (left sidebar)
+    ImGui::BeginChild("##track_headers", ImVec2(trackHeaderW, 0), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_1));
 
     for (int ch = 0; ch < app.engine.channelCount(); ++ch) {
         ChannelState& cs = app.engine.channel(ch);
-        ImGui::PushID(1000 + ch);
-        const bool sel = ch == app.selectedChannel;
-        ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImGui::ColorConvertU32ToFloat4(kChanColors[ch]) : ImVec4(0.13f, 0.14f, 0.17f, 1.0f));
-        if (ImGui::Button(cs.name.c_str(), ImVec2(92, cellH))) app.selectedChannel = ch;
-        ImGui::PopStyleColor();
-        ImGui::SameLine(0, 2);
+        bool sel = (ch == app.selectedChannel);
+        ImGui::PushID(ch);
 
-        for (int s = 0; s < len; ++s) {
-            Step& st = pat.grid[(size_t) ch][(size_t) s];
-            const bool isCur = app.engine.isPlaying() && s == curStep;
-            const bool beat = (s % 4) == 0;
-            ImU32 col;
-            if (st.on) col = kChanColors[ch];
-            else if (isCur) col = 0xFF3A4152;
-            else col = beat ? 0xFF1C2029 : 0xFF15181F;
-            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::ColorConvertU32ToFloat4(col));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::ColorConvertU32ToFloat4(col));
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::ColorConvertU32ToFloat4(col));
-            char lbl[8] = "";
-            if (st.on && st.pitch != 0) std::snprintf(lbl, sizeof(lbl), "%+d", (int) st.pitch);
-            ImGui::PushID(s);
-            if (ImGui::Button(lbl, ImVec2(cellW - 2, cellH))) {
-                st.on = !st.on;
-                if (st.on) st.velocity = 0.85f;
-                app.painting = true;
-                app.paintValue = st.on;
-                if (st.on && cs.mode == ChannelMode::Notes) {
-                    app.engine.queueLiveNote(ch, cs.basePitch + st.pitch, true, st.velocity);
-                    app.engine.queueLiveNote(ch, cs.basePitch + st.pitch, false, 0.0f);
-                }
-                app.publish();
-            }
-            ImGui::PopStyleColor(3);
-            ImGui::PopID();
-            if (ImGui::IsItemHovered()) {
-                const int note = cs.basePitch + st.pitch;
-                ImGui::SetTooltip("%s  vel %.2f\nwheel: pitch offset", noteName(note).c_str(), st.velocity);
-                if (io.MouseWheel != 0.0f) {
-                    st.pitch = (int8_t) std::clamp((int) st.pitch + (io.MouseWheel > 0 ? 1 : -1), -24, 24);
-                    st.on = true;
-                    app.publish();
-                }
-                if (app.painting && ImGui::IsMouseDown(ImGuiMouseButton_Left) && st.on != app.paintValue) {
-                    st.on = app.paintValue;
-                    app.publish();
-                }
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                    st.on = false;
-                    st.pitch = 0;
-                    app.publish();
-                }
-            }
-            if (s + 1 < len) ImGui::SameLine(0, 2);
-        }
+        // Track header row
+        ImVec2 rowMin = ImGui::GetCursorScreenPos();
+        ImVec2 rowMax(rowMin.x + trackHeaderW - 4, rowMin.y + 60);
+
+        // Background
+        if (sel) dl->AddRectFilled(rowMin, rowMax, withAlpha(kChanColors[ch], 0.15f), RADIUS_2);
+        dl->AddRect(rowMin, rowMax, sel ? kChanColors[ch] : BORDER, RADIUS_2, 0, sel ? 2.0f : 1.0f);
+
+        // Color indicator
+        dl->AddCircleFilled(ImVec2(rowMin.x + 16, rowMin.y + 16), 8, kChanColors[ch], 12);
+
+        // Name
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + 40, rowMin.y + 4));
+        ImGui::Text("%s", cs.name.c_str());
+
+        // Mute/Solo
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + 40, rowMin.y + 28));
+        bool m = cs.mute;
+        if (toggle("m", &m, ToggleStyle::LED, ACCENT_ROSE, 14)) { cs.mute = m; }
+        ImGui::SameLine(0, 6);
+        bool s = cs.solo;
+        if (toggle("s", &s, ToggleStyle::LED, ACCENT_AMBER, 14)) { cs.solo = s; }
+        ImGui::SameLine(0, 12);
+
+        // Volume knob
+        float gain = cs.gain;
+        knob("vol", &gain, 0.0f, 1.5f, 36, ACCENT_ORANGE, 0.8f, false, "", 2);
+        cs.gain = gain;
+
+        // Pan knob
+        ImGui::SameLine(0, 6);
+        float pan = cs.pan;
+        knob("pan", &pan, -1.0f, 1.0f, 36, ACCENT_CYAN, 0.0f, false, "", 2);
+        cs.pan = pan;
+
+        // Select on click
+        if (ImGui::IsMouseClicked(0) && ImGui::IsItemHovered()) app.selectedChannel = ch;
+
         ImGui::PopID();
+        ImGui::Dummy(ImVec2(0, 4));
     }
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) app.painting = false;
-}
 
-static void pianoRoll(App& app, UiState& ui) {
-    const int ch = app.selectedChannel;
-    ChannelState& cs = app.engine.channel(ch);
-    const int p = std::clamp(app.selectedPattern, 0, kMaxPatterns - 1);
-    PatternData& pat = app.song.patterns[(size_t) p];
-    const int len = std::clamp(pat.length, 16, kMaxSteps);
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
 
-    ImGui::Text("PIANO ROLL  ·  %s (pattern %d)", cs.name.c_str(), p + 1);
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(60);
-    ImGui::SliderInt("len##nlen", &ui.pianoRollLen, 1, 8);
+    // Track lanes (right side)
+    ImGui::SameLine(0, 4);
+    ImGui::BeginChild("##track_lanes", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG));
 
-    const float rowH = 13.0f;
-    const float labelW = 44.0f;
-    const float availW = ImGui::GetContentRegionAvail().x;
-    const float cellW = std::max(14.0f, (availW - labelW - 8) / (float) len);
-    const int hi = 84, lo = 36;
+    float laneH = 80.0f;
+    for (int ch = 0; ch < app.engine.channelCount(); ++ch) {
+        ChannelState& cs = app.engine.channel(ch);
+        const auto& pat = app.song.patterns[(size_t) std::clamp(app.selectedPattern, 0, kMaxPatterns - 1)];
 
-    if (ImGui::BeginChild("##pianoroll", ImVec2(0, 0), ImGuiChildFlags_Borders)) {
-        for (int pitch = hi; pitch >= lo; --pitch) {
-            const bool black = (pitch % 12 == 1 || pitch % 12 == 3 || pitch % 12 == 6 || pitch % 12 == 8 || pitch % 12 == 10);
-            ImGui::PushID(5000 + pitch);
-            ImGui::PushStyleColor(ImGuiCol_Button, black ? ImVec4(0.08f, 0.08f, 0.10f, 1.0f) : ImVec4(0.16f, 0.17f, 0.20f, 1.0f));
-            if (pitch % 12 == 0) ImGui::Button(noteName(pitch).c_str(), ImVec2(labelW, rowH));
-            else ImGui::Button("", ImVec2(labelW, rowH));
-            ImGui::PopStyleColor();
-            ImGui::SameLine(0, 1);
+        ImGui::PushID(1000 + ch);
+        ImVec2 laneMin = ImGui::GetCursorScreenPos();
+        ImVec2 laneMax(laneMin.x + ImGui::GetContentRegionAvail().x, laneMin.y + laneH);
 
-            for (int s = 0; s < len; ++s) {
-                int noteIdx = -1;
-                for (int i = 0; i < (int) pat.notes[(size_t) ch].size(); ++i) {
-                    const auto& n = pat.notes[(size_t) ch][(size_t) i];
-                    if (n.pitch == pitch && s >= n.start && s < n.start + n.length) noteIdx = i;
-                }
-                ImGui::PushID(s);
-                ImGui::PushStyleColor(ImGuiCol_Button,
-                    noteIdx >= 0 ? ImGui::ColorConvertU32ToFloat4(kChanColors[ch]) : ImVec4(0.11f, 0.12f, 0.145f, 1.0f));
-                if (ImGui::Button("", ImVec2(cellW - 1, rowH))) {
-                    if (noteIdx >= 0) {
-                        pat.notes[(size_t) ch].erase(pat.notes[(size_t) ch].begin() + noteIdx);
-                    } else {
-                        auto& vec = pat.notes[(size_t) ch];
-                        vec.erase(std::remove_if(vec.begin(), vec.end(), [&](const NoteEv& n) {
-                                      return n.pitch == pitch && s >= n.start && s < n.start + n.length;
-                                  }), vec.end());
-                        vec.push_back(NoteEv { (uint16_t) s, (uint16_t) ui.pianoRollLen, (uint8_t) pitch, 105 });
-                        app.engine.queueLiveNote(ch, pitch, true, 0.85f);
-                        app.engine.queueLiveNote(ch, pitch, false, 0.0f);
-                    }
-                    app.publish();
-                }
-                ImGui::PopStyleColor();
-                ImGui::PopID();
-                if (s + 1 < len) ImGui::SameLine(0, 1);
-            }
-            ImGui::PopID();
+        // Lane background with bar grid
+        dl->AddRectFilled(laneMin, laneMax, ch % 2 == 0 ? BG : BG_ELEVATED_1, 0);
+        for (int bar = 0; bar <= app.song.loopBars; ++bar) {
+            float x = laneMin.x + (laneMax.x - laneMin.x) * (float)bar / app.song.loopBars;
+            dl->AddLine(ImVec2(x, laneMin.y), ImVec2(x, laneMax.y), BORDER, 0.5f);
         }
+
+        // Draw clips from playlist
+        for (const auto& clip : app.song.playlist) {
+            if (clip.pattern >= kMaxPatterns) continue;
+            const auto& clipPat = app.song.patterns[(size_t) clip.pattern];
+            // Check if this channel has content in the clip
+            bool hasContent = false;
+            for (int s = 0; s < clipPat.length; ++s) {
+                if (clipPat.grid[(size_t) ch][(size_t) s].on || !clipPat.notes[(size_t) ch].empty()) {
+                    hasContent = true; break;
+                }
+            }
+            if (!hasContent) continue;
+
+            float cx1 = laneMin.x + (laneMax.x - laneMin.x) * (float)clip.startBar / app.song.loopBars;
+            float cx2 = laneMin.x + (laneMax.x - laneMin.x) * (float)(clip.startBar + clip.lengthBars) / app.song.loopBars;
+            ImVec2 clipMin(cx1, laneMin.y + 4);
+            ImVec2 clipMax(cx2, laneMax.y - 4);
+
+            // Clip color based on pattern type
+            ImU32 clipColor = kChanColors[ch];
+            if (clipPat.length > 16) clipColor = lerpColor(clipColor, ACCENT_INDIGO, 0.3f);
+
+            dl->AddRectFilled(clipMin, clipMax, clipColor, RADIUS_2);
+            dl->AddRect(clipMin, clipMax, withAlpha(clipColor, 0.8f), RADIUS_2, 0, 1.5f);
+
+            // Clip label
+            char clipLabel[32];
+            std::snprintf(clipLabel, sizeof(clipLabel), "P%d (%db)", clip.pattern + 1, clip.lengthBars);
+            ImVec2 ts = ImGui::CalcTextSize(clipLabel);
+            dl->AddText(ImVec2(clipMin.x + 8, clipMin.y + (laneH - ts.y) * 0.5f), TEXT_INVERTED, clipLabel);
+        }
+
+        // Playhead in lane
+        float phx2 = laneMin.x + (laneMax.x - laneMin.x) * app.arrangerPlayhead;
+        dl->AddLine(ImVec2(phx2, laneMin.y), ImVec2(phx2, laneMax.y), withAlpha(ACCENT_ROSE, 0.7f), 1.0f);
+
+        ImGui::Dummy(ImVec2(0, laneH));
+        ImGui::PopID();
+        ImGui::Dummy(ImVec2(0, 2));
     }
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
     ImGui::EndChild();
 }
 
-static void playlistUi(App& app) {
-    ImGui::TextUnformatted("PLAYLIST");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("+ Clip##addclip")) {
-        int start = 0;
-        for (const auto& c : app.song.playlist) start = std::max(start, (int) c.startBar + c.lengthBars);
-        app.song.playlist.push_back(Clip { (int16_t) app.selectedPattern, (int16_t) start, 4 });
-        app.publish();
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Clear##clearpl")) {
-        app.song.playlist.clear();
-        app.publish();
-    }
-    if (app.song.playlist.empty()) {
-        ImGui::TextDisabled("empty = loop current pattern");
-        return;
-    }
-    int bar = 0;
-    for (int i = 0; i < (int) app.song.playlist.size(); ++i) {
-        auto& c = app.song.playlist[(size_t) i];
-        c.startBar = (int16_t) bar;
-        ImGui::PushID(7000 + i);
-        ImGui::Text("Bar %d:", bar + 1);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90);
-        int pat = c.pattern;
-        if (ImGui::InputInt("pat", &pat)) {
-            c.pattern = (int16_t) std::clamp(pat, 0, app.song.patternCount - 1);
-            app.publish();
-        }
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(90);
-        int lenBars = c.lengthBars;
-        if (ImGui::InputInt("bars", &lenBars)) {
-            c.lengthBars = (int16_t) std::clamp(lenBars, 1, 64);
-            app.publish();
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton("X##delclip")) {
-            app.song.playlist.erase(app.song.playlist.begin() + i);
-            app.publish();
-            bar += c.lengthBars;
-            ImGui::PopID();
-            --i;
-            continue;
-        }
-        ImGui::PopID();
-        bar += c.lengthBars;
-    }
-}
+// ============================================================================
+// VIEW: PIANO ROLL (F7) — Note Grid, Velocity Lanes, Quantization, Scale Highlight
+// ============================================================================
 
-static void mixerStrip(App& app) {
-    const float stripW = 96.0f;
-    for (int ch = 0; ch < app.engine.channelCount(); ++ch) {
-        ChannelState& cs = app.engine.channel(ch);
-        ImGui::PushID(8000 + ch);
-        if (ImGui::BeginChild("##strip", ImVec2(stripW, 0), ImGuiChildFlags_Borders)) {
-            const bool sel = ch == app.selectedChannel;
-            ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImGui::ColorConvertU32ToFloat4(kChanColors[ch]) : ImVec4(0.13f, 0.14f, 0.17f, 1.0f));
-            if (ImGui::Button(cs.name.c_str(), ImVec2(stripW - 12, 22))) app.selectedChannel = ch;
-            ImGui::PopStyleColor();
-
-            float gain = cs.gain;
-            ImGui::VSliderFloat("##gain", ImVec2(stripW - 24, 110), &gain, 0.0f, 1.5f, "");
-            if (gain != cs.gain) cs.gain = gain;
-            ImGui::Text("%.2f", cs.gain);
-
-            float pan = cs.pan;
-            ImGui::SetNextItemWidth(stripW - 16);
-            if (ImGui::SliderFloat("pan", &pan, -1.0f, 1.0f, "%.2f")) cs.pan = pan;
-
-            if (ImGui::SmallButton(cs.mute ? "MUTE" : "Mute")) cs.mute = !cs.mute;
-            ImGui::SameLine();
-            if (ImGui::SmallButton(cs.solo ? "SOLO" : "Solo")) cs.solo = !cs.solo;
-
-            const float peak = app.engine.channelMeter(ch).peak.load(std::memory_order_relaxed);
-            const float rms = app.engine.channelMeter(ch).rms.load(std::memory_order_relaxed);
-            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, ImGui::ColorConvertU32ToFloat4(kChanColors[ch]));
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "pk %.2f", peak);
-            ImGui::ProgressBar(std::clamp(peak, 0.0f, 1.0f), ImVec2(stripW - 16, 8), buf);
-            std::snprintf(buf, sizeof(buf), "rms %.2f", rms);
-            ImGui::ProgressBar(std::clamp(rms, 0.0f, 1.0f), ImVec2(stripW - 16, 8), buf);
-            ImGui::PopStyleColor();
-        }
-        ImGui::EndChild();
-        ImGui::PopID();
-        ImGui::SameLine();
-    }
-}
-
-static void pianoWidget(App& app) {
-    const int ch = app.selectedChannel;
-    const int lo = 48, hi = 72;   // C3..C5
-    ImGui::Text("KEYBOARD  ·  ch %d %s  (A W S E D F T G Y H U J K = C4..)", ch + 1,
-                app.engine.channel(ch).name.c_str());
-    const float availW = ImGui::GetContentRegionAvail().x;
-    int whites = 0;
-    for (int n = lo; n <= hi; ++n) {
-        const int pc = n % 12;
-        if (!(pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10)) ++whites;
-    }
-    const float ww = availW / std::max(whites, 1);
-    const float wh = 74.0f;
-    const ImVec2 origin = ImGui::GetCursorScreenPos();
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    int wi = 0;
-    for (int n = lo; n <= hi; ++n) {
-        const int pc = n % 12;
-        const bool black = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
-        if (!black) {
-            const ImVec2 a(origin.x + wi * ww, origin.y);
-            const ImVec2 b(origin.x + (wi + 1) * ww, origin.y + wh);
-            dl->AddRectFilled(a, b, app.heldPianoNote == n ? 0xFF2DD4BF : 0xFFEDEFF2, 3.0f);
-            dl->AddRect(a, b, 0xFF9AA1AD, 3.0f);
-            ImGui::SetCursorScreenPos(a);
-            ImGui::PushID(n);
-            ImGui::InvisibleButton("##wk", ImVec2(ww, wh));
-            ImGui::PopID();
-            if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                app.heldPianoNote = n;
-                app.engine.queueLiveNote(ch, n, true, 0.9f);
-            }
-            ++wi;
-        }
-    }
-    // black keys overlay
-    wi = 0;
-    for (int n = lo; n <= hi; ++n) {
-        const int pc = n % 12;
-        const bool black = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
-        if (!black) { ++wi; continue; }
-        const float bw = ww * 0.62f;
-        const ImVec2 a(origin.x + wi * ww - bw * 0.5f, origin.y);
-        dl->AddRectFilled(a, ImVec2(a.x + bw, origin.y + wh * 0.62f),
-                          app.heldPianoNote == n ? 0xFF2DD4BF : 0xFF17191F, 3.0f);
-        ImGui::SetCursorScreenPos(a);
-        ImGui::PushID(n);
-        ImGui::InvisibleButton("##bk", ImVec2(bw, wh * 0.62f));
-        ImGui::PopID();
-        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            app.heldPianoNote = n;
-            app.engine.queueLiveNote(ch, n, true, 0.9f);
-        }
-    }
-    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + wh + 4));
-    if (app.heldPianoNote >= 0 && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        app.engine.queueLiveNote(ch, app.heldPianoNote, false, 0.0f);
-        app.heldPianoNote = -1;
-    }
-}
-
-static void inspector(App& app) {
-    const int ch = app.selectedChannel;
+static void drawPianoRollView(App& app) {
+    int ch = app.selectedChannel;
     ChannelState& cs = app.engine.channel(ch);
-    ImGui::Text("CHANNEL %d", ch + 1);
-    ImGui::Separator();
-
-    if (app.nameBufForChannel != ch) {
-        app.nameBufForChannel = ch;
-        std::snprintf(app.nameBuf, sizeof(app.nameBuf), "%s", cs.name.c_str());
-    }
-    if (ImGui::InputText("name", app.nameBuf, sizeof(app.nameBuf))) {
-        cs.name = app.nameBuf;
-    }
-
-    int kind = (int) cs.kind;
-    ImGui::SetNextItemWidth(170);
-    if (ImGui::Combo("instrument", &kind, kKindNames, 4)) {
-        if (kind == (int) InstKind::Synth) {
-            int preset = 0;
-            if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) preset = si->presetIndex();
-            app.engine.loadSynth(ch, preset);
-        } else if (kind == (int) InstKind::Drum) {
-            app.engine.loadDrums(ch);
-        }
-        // Sampler/VST need explicit load actions below; keep kind label in sync only if loaded:
-        if (kind != (int) InstKind::Sampler && kind != (int) InstKind::Vst) {
-            // loadSynth/loadDrums already set kind
-        }
-    }
-
-    int mode = (int) cs.mode;
-    ImGui::SetNextItemWidth(170);
-    if (ImGui::Combo("mode", &mode, "Steps\0Notes\0")) cs.mode = (ChannelMode) mode;
-
-    int base = cs.basePitch;
-    ImGui::SetNextItemWidth(170);
-    if (ImGui::SliderInt("base pitch", &base, 0, 127)) cs.basePitch = base;
-    ImGui::SameLine();
-    ImGui::TextUnformatted(noteName(cs.basePitch).c_str());
-
-    float gain = cs.gain;
-    ImGui::SetNextItemWidth(220);
-    if (ImGui::SliderFloat("gain", &gain, 0.0f, 1.5f, "%.2f")) cs.gain = gain;
-    float pan = cs.pan;
-    ImGui::SetNextItemWidth(220);
-    if (ImGui::SliderFloat("pan", &pan, -1.0f, 1.0f, "%.2f")) cs.pan = pan;
-
-    // --- synth presets
-    if (cs.kind == InstKind::Synth) {
-        const auto& presets = neuronx::factoryPresets();
-        int cur = 0;
-        if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) cur = si->presetIndex();
-        const char* curName = presets.empty() ? "?" : presets[(size_t) std::clamp(cur, 0, (int) presets.size() - 1)].name.data();
-        ImGui::SetNextItemWidth(220);
-        if (ImGui::BeginCombo("NEURON-X preset", curName)) {
-            for (int i = 0; i < (int) presets.size(); ++i) {
-                const bool sel = i == cur;
-                char buf[160];
-                std::snprintf(buf, sizeof(buf), "%s  [%.*s]", std::string(presets[(size_t) i].name).c_str(),
-                              (int) presets[(size_t) i].category.size(), presets[(size_t) i].category.data());
-                if (ImGui::Selectable(buf, sel)) {
-                    if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) si->loadPreset(i);
-                    else app.engine.loadSynth(ch, i);
-                }
-                if (sel) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-    }
-
-    // --- sampler
-    if (cs.kind == InstKind::Sampler) {
-        ImGui::TextDisabled("%s", cs.vstPath.empty() ? "(no sample)" : cs.vstPath.c_str());
-    }
-    ImGui::InputText("sample.wav", app.samplePath, sizeof(app.samplePath));
-    if (ImGui::Button("Load sampler")) {
-        std::string err;
-        if (app.engine.loadSampler(ch, app.samplePath, err)) app.setStatus("sampler loaded: " + std::string(app.samplePath));
-        else app.setStatus("sampler: " + err);
-    }
-
-    // --- FX slots
-    ImGui::Separator();
-    ImGui::TextUnformatted("INSERT FX");
-    for (int s = 0; s < kMaxFxSlots; ++s) {
-        FxParams& p = cs.fx[(size_t) s];
-        ImGui::PushID(9000 + s);
-        bool on = p.on;
-        if (ImGui::Checkbox("##on", &on)) {
-            p.on = on;
-            app.engine.setFx(ch, s, (FxKind) app.fxKind[ch][s], p);
-        }
-        ImGui::SameLine();
-        int kind = app.fxKind[ch][s];
-        ImGui::SetNextItemWidth(150);
-        if (ImGui::Combo("##kind", &kind, kFxNames, 6)) {
-            app.fxKind[ch][s] = kind;
-            p.on = true;
-            app.engine.setFx(ch, s, (FxKind) kind, p);
-        }
-        float v;
-        char idbuf[32];
-        // Row 1: a, b
-        std::snprintf(idbuf, sizeof(idbuf), "%s##a%d", kFxLabels[kind][0], s);
-        v = p.a;
-        ImGui::SetNextItemWidth(170);
-        if (ImGui::SliderFloat(idbuf, &v, 0.0f, 1.0f, "%.2f")) { p.a = v; app.engine.setFx(ch, s, (FxKind) kind, p); }
-        ImGui::SameLine();
-        std::snprintf(idbuf, sizeof(idbuf), "%s##b%d", kFxLabels[kind][1], s);
-        v = p.b;
-        ImGui::SetNextItemWidth(170);
-        if (ImGui::SliderFloat(idbuf, &v, 0.0f, 1.0f, "%.2f")) { p.b = v; app.engine.setFx(ch, s, (FxKind) kind, p); }
-        // Row 2: c, d (only when the effect uses d)
-        std::snprintf(idbuf, sizeof(idbuf), "%s##c%d", kFxLabels[kind][2], s);
-        v = p.c;
-        ImGui::SetNextItemWidth(170);
-        if (ImGui::SliderFloat(idbuf, &v, 0.0f, 1.0f, "%.2f")) { p.c = v; app.engine.setFx(ch, s, (FxKind) kind, p); }
-        if (kFxLabels[kind][3][0] != '\0') {
-            ImGui::SameLine();
-            std::snprintf(idbuf, sizeof(idbuf), "%s##d%d", kFxLabels[kind][3], s);
-            v = p.d;
-            ImGui::SetNextItemWidth(170);
-            if (ImGui::SliderFloat(idbuf, &v, 0.0f, 1.0f, "%.2f")) { p.d = v; app.engine.setFx(ch, s, (FxKind) kind, p); }
-        }
-        ImGui::PopID();
-    }
-
-    // --- VST params + editor
-    if (VstInstrument* vi = app.vstFor(ch)) {
-        ImGui::Separator();
-        ImGui::Text("VST3: %s", vi->displayName().c_str());
-        const bool hasEd = vi->vst()->hasEditor();
-        const bool edOpen = app.vstWindows.count(ch) != 0;
-        if (edOpen) {
-            if (ImGui::Button("Close editor")) app.closeVstEditor(ch);
-        } else if (hasEd && ImGui::Button("Open editor")) {
-            std::string err;
-            if (!app.openVstEditor(ch, err)) app.setStatus("editor: " + err);
-        }
-        auto& params = vi->vst()->params();
-        if (ImGui::CollapsingHeader("Parameters")) {
-            if (params.empty()) ImGui::TextDisabled("(no parameters reported)");
-            for (const auto& pi : params) {
-                char idbuf[96];
-                std::snprintf(idbuf, sizeof(idbuf), "##vp%u", pi.id);
-                double v = vi->vst()->getParam(pi.id);
-                ImGui::PushID((int) pi.id);
-                char label[160];
-                if (!pi.units.empty()) std::snprintf(label, sizeof(label), "%s (%s)", pi.title.c_str(), pi.units.c_str());
-                else std::snprintf(label, sizeof(label), "%s", pi.title.c_str());
-                ImGui::SetNextItemWidth(150);
-                bool changed = false;
-                float fv = (float) v;
-                changed = ImGui::SliderFloat(label, &fv, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
-                if (changed) {
-                    if (pi.stepCount > 0) {
-                        const double steps = (double) (pi.stepCount + 1);
-                        v = std::round(fv * (steps - 1.0)) / std::max(steps - 1.0, 1.0);
-                    } else {
-                        v = fv;
-                    }
-                }
-                if (changed) vi->vst()->setParam(pi.id, v);
-                ImGui::PopID();
-                (void) idbuf;
-            }
-            if (ImGui::Button("Refresh params")) vi->vst()->refreshParams();
-        }
-    }
-}
-
-static void browser(App& app) {
-    ImGui::TextUnformatted("VST3 BROWSER");
-    ImGui::SetNextItemWidth(190);
-    ImGui::InputTextWithHint("##filter", "filter...", app.vstFilter, sizeof(app.vstFilter));
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Rescan")) {
-        app.vstPlugins = vst3::scanRoots();
-        app.setStatus("VST3 scan: " + std::to_string(app.vstPlugins.size()) + " plugin(s)");
-    }
-    if (app.vstPlugins.empty()) {
-        ImGui::TextDisabled("no VST3 found in ~/.vst3, /usr/lib/vst3 ...");
-    }
-    int idx = 0;
-    for (const auto& pi : app.vstPlugins) {
-        if (app.vstFilter[0] != '\0') {
-            std::string hay = pi.name + " " + pi.vendor + " " + pi.bundle;
-            std::string needle = app.vstFilter;
-            std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
-            std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
-            if (hay.find(needle) == std::string::npos) { ++idx; continue; }
-        }
-        ImGui::PushID(idx);
-        ImGui::TextUnformatted(pi.name.c_str());
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s%s", pi.vendor.c_str(), pi.isInstrument ? " · instr" : "");
-        if (ImGui::SmallButton("Load->sel")) {
-            std::string err;
-            if (app.loadVst(app.selectedChannel, pi, err)) {
-                app.setStatus("loaded VST3: " + pi.name);
-            } else {
-                app.setStatus("VST load failed: " + err);
-            }
-        }
-        ImGui::PopID();
-        ++idx;
-    }
-}
-
-// -------------------------------------------------------------------- main ---
-
-// Unified FL-Studio-style Channel Rack + Step Sequencer (mute LED, pan/vol knobs, channel button, beat-grouped steps).
-static void flChannelRack(App& app, int curStep) {
-    const fl::Theme ft{};
-    const int p = std::clamp(app.selectedPattern, 0, kMaxPatterns - 1);
+    int p = std::clamp(app.selectedPattern, 0, kMaxPatterns - 1);
     PatternData& pat = app.song.patterns[(size_t) p];
-    const int len = std::clamp(pat.length, 16, kMaxSteps);
+    int len = std::clamp(pat.length, 16, kMaxSteps);
+    int totalSteps = len;
 
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(ft.orange), "CHANNEL RACK");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("<##flpat")) app.selectedPattern = std::max(0, app.selectedPattern - 1);
-    ImGui::SameLine();
-    ImGui::Text("Pat %d", p + 1);
-    ImGui::SameLine();
-    if (ImGui::SmallButton(">##flpat")) app.selectedPattern = std::min(kMaxPatterns - 1, app.selectedPattern + 1);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("-##flch")) app.engine.setChannelCount(std::max(1, app.engine.channelCount() - 1));
-    ImGui::SameLine();
-    if (ImGui::SmallButton("+##flch")) app.engine.setChannelCount(std::min(kMaxChannels, app.engine.channelCount() + 1));
-    ImGui::SameLine();
-    if (ImGui::SmallButton(len == 16 ? "16st" : (len == 32 ? "32st" : "64st"))) {
-        pat.length = (len == 16) ? 32 : (len == 32 ? 64 : 16);
+    // Toolbar
+    ImGui::BeginChild("##pr_toolbar", ImVec2(0, 44), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
+
+    ImGui::TextColored(toVec4(ACCENT_INDIGO), "PIANO ROLL  ·  %s (Pattern %d)", cs.name.c_str(), p + 1);
+    ImGui::SameLine(0, SPACE_4);
+
+    // Key/Scale selector
+    static const char* keys[] = { "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
+    static const char* scales[] = { "Major", "Minor", "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian" };
+
+    ImGui::SetNextItemWidth(70);
+    if (ImGui::BeginCombo("##key", app.pianoRollKey.c_str())) {
+        for (const char* k : keys) {
+            if (ImGui::Selectable(k, app.pianoRollKey == k)) app.pianoRollKey = k;
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0, 4);
+    ImGui::SetNextItemWidth(100);
+    if (ImGui::BeginCombo("##scale", app.pianoRollScale.c_str())) {
+        for (const char* s : scales) {
+            if (ImGui::Selectable(s, app.pianoRollScale == s)) app.pianoRollScale = s;
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0, 8);
+
+    // Scale highlight toggle
+    toggle("scale_hl", &app.pianoRollScaleHighlight, ToggleStyle::Chip, ACCENT_CYAN, 24, "Scale Guide");
+
+    ImGui::SameLine(0, 16);
+
+    // Note duration
+    ImGui::TextDisabled("Dur:");
+    ImGui::SameLine(0, 4);
+    static const std::pair<int, const char*> durations[] = {
+        {1, "1/16"}, {2, "1/8"}, {4, "1/4"}, {8, "1/2"}, {16, "1/1"}
+    };
+    for (auto& d : durations) {
+        bool sel = (app.pianoRollNoteDuration == d.first);
+        ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(ACCENT_INDIGO) : toVec4(BG_ELEVATED_3));
+        ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.08f, 0.08f, 0.09f, 1.0f) : toVec4(TEXT));
+        if (ImGui::Button(d.second, ImVec2(0, 24))) app.pianoRollNoteDuration = d.first;
+        ImGui::PopStyleColor(2);
+        ImGui::SameLine(0, 2);
+    }
+
+    ImGui::SameLine(0, 16);
+
+    // Quantize / Clear
+    if (button("Quantize", ButtonVariant::Secondary, ImVec2(70, 24))) {
+        for (auto& n : pat.notes[(size_t) ch]) {
+            n.start = (uint16_t)std::round((float)n.start);
+            n.length = (uint16_t)std::max(1, (int)std::round((float)n.length));
+        }
         app.publish();
     }
-    ImGui::SameLine();
+    ImGui::SameLine(0, 4);
+    if (button("Clear", ButtonVariant::Destructive, ImVec2(70, 24))) {
+        pat.notes[(size_t) ch].clear();
+        app.publish();
+    }
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
+    // Piano Roll Grid
+    const float leftKeyboardW = 56.0f;
+    const float gridAvailW = ImGui::GetContentRegionAvail().x - leftKeyboardW - 4;
+    const float rowH = 20.0f;
+    const int hiNote = 84, loNote = 36;
+    const int noteCount = hiNote - loNote + 1;
+
+    // Calculate scale notes
+    static const int8_t majorIntervals[7] = { 0, 2, 4, 5, 7, 9, 11 };
+    static const int8_t minorIntervals[7] = { 0, 2, 3, 5, 7, 8, 10 };
+    const int8_t* scaleIntervals = minorIntervals; // Simplified
+
+    int rootNote = 0; // C = 0
+    for (int i = 0; i < 12; ++i) if (keys[i] == app.pianoRollKey) { rootNote = i; break; }
+    bool inScale[128] = { false };
+    for (int oct = 0; oct < 11; ++oct) {
+        for (int d = 0; d < 7; ++d) {
+            int midi = oct * 12 + rootNote + scaleIntervals[d];
+            if (midi >= 0 && midi < 128) inScale[midi] = true;
+        }
+    }
+
+    // Left: Piano keyboard
+    ImGui::BeginChild("##pr_keyboard", ImVec2(leftKeyboardW, 0), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_3));
+
+    for (int midi = hiNote; midi >= loNote; --midi) {
+        int pc = midi % 12;
+        bool isBlack = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
+        bool inKey = app.pianoRollScaleHighlight && inScale[midi];
+
+        ImGui::PushID(midi);
+        if (isBlack) {
+            // Black key - draw as thin button on right
+            ImGui::Dummy(ImVec2(10, 0));
+            ImGui::SameLine(0, 0);
+            ImGui::PushStyleColor(ImGuiCol_Button, inKey ? toVec4(withAlpha(ACCENT_INDIGO, 0.2f)) : toVec4(0xFF0F1218));
+            ImGui::PushStyleColor(ImGuiCol_Text, toVec4(TEXT_DIM));
+            if (ImGui::Button("", ImVec2(leftKeyboardW - 14, rowH))) {
+                app.engine.queueLiveNote(ch, midi, true, 0.8f);
+                app.engine.queueLiveNote(ch, midi, false, 0.0f);
+            }
+            ImGui::PopStyleColor(2);
+        } else {
+            // White key
+            ImGui::PushStyleColor(ImGuiCol_Button, inKey ? toVec4(withAlpha(ACCENT_INDIGO, 0.15f)) : toVec4(0xFF1A202C));
+            ImGui::PushStyleColor(ImGuiCol_Text, toVec4(TEXT));
+            char name[8];
+            std::snprintf(name, sizeof(name), "%s%d", keys[pc], midi / 12 - 1);
+            if (ImGui::Button(name, ImVec2(leftKeyboardW - 4, rowH))) {
+                app.engine.queueLiveNote(ch, midi, true, 0.8f);
+                app.engine.queueLiveNote(ch, midi, false, 0.0f);
+            }
+            ImGui::PopStyleColor(2);
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
+    // Right: Note grid
+    ImGui::SameLine(0, 4);
+    ImGui::BeginChild("##pr_grid", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG));
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 gridPos = ImGui::GetCursorScreenPos();
+    float gridW = gridAvailW;
+    float gridH = noteCount * rowH;
+
+    // Step header
+    ImGui::Dummy(ImVec2(0, 24));
+    ImVec2 stepHeaderPos = ImGui::GetCursorScreenPos();
+    for (int s = 0; s < totalSteps; ++s) {
+        float x = stepHeaderPos.x + gridW * (float)s / totalSteps;
+        bool isBeat = (s % 4) == 0;
+        dl->AddLine(ImVec2(x, stepHeaderPos.y), ImVec2(x, stepHeaderPos.y + gridH + 24),
+                    isBeat ? BORDER_DIM : BORDER, isBeat ? 1.0f : 0.5f);
+        if (isBeat) {
+            dl->AddText(ImVec2(x + 2, stepHeaderPos.y - 20), isBeat ? ACCENT_INDIGO : TEXT_DIM,
+                        std::to_string(s / 4 + 1).c_str());
+        }
+    }
+
+    // Grid rows (notes)
+    for (int noteIdx = 0; noteIdx < noteCount; ++noteIdx) {
+        int midi = hiNote - noteIdx;
+        int pc = midi % 12;
+        bool isBlack = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
+        bool inKey = app.pianoRollScaleHighlight && inScale[midi];
+
+        float y = gridPos.y + 24 + noteIdx * rowH;
+
+        // Row background
+        ImU32 rowBg = isBlack ? 0xFF0F1218 : (inKey ? withAlpha(ACCENT_INDIGO, 0.05f) : 0xFF0A0C11);
+        if (noteIdx % 2 == 0) rowBg = lerpColor(rowBg, 0xFF000000, 0.02f);
+        dl->AddRectFilled(ImVec2(gridPos.x, y), ImVec2(gridPos.x + gridW, y + rowH), rowBg, 0);
+
+        // Horizontal grid lines
+        dl->AddLine(ImVec2(gridPos.x, y), ImVec2(gridPos.x + gridW, y), BORDER, 0.5f);
+
+        // Draw notes on this row
+        for (const auto& n : pat.notes[(size_t) ch]) {
+            if (n.pitch != midi) continue;
+            float nx1 = gridPos.x + gridW * (float)n.start / totalSteps;
+            float nx2 = gridPos.x + gridW * (float)(n.start + n.length) / totalSteps;
+            ImVec2 noteMin(nx1, y + 2);
+            ImVec2 noteMax(nx2, y + rowH - 2);
+
+            // Velocity color intensity
+            float v = n.vel / 127.0f;
+            ImU32 noteColor = lerpColor(kChanColors[ch], ACCENT_INDIGO, v * 0.3f);
+            ImU32 noteBorder = lerpColor(noteColor, TEXT_INVERTED, 0.5f);
+
+            dl->AddRectFilled(noteMin, noteMax, noteColor, 3.0f);
+            dl->AddRect(noteMin, noteMax, noteBorder, 3.0f, 0, 1.0f);
+
+            // Note label
+            char noteLabel[16];
+            std::snprintf(noteLabel, sizeof(noteLabel), "%s v%d", keys[pc], n.vel);
+            ImVec2 ts = ImGui::CalcTextSize(noteLabel);
+            if (nx2 - nx1 > ts.x + 8) {
+                dl->AddText(ImVec2(noteMin.x + 4, noteMin.y + (rowH - ts.y) * 0.5f - 2), TEXT_INVERTED, noteLabel);
+            }
+        }
+    }
+
+    // Playhead
+    float playheadBeats = app.engine.positionBeats();
+    int curGlobalStep = (int)std::floor(playheadBeats * 4.0);
+    int curStep = app.songMode ? (curGlobalStep % totalSteps) : -1;
+    if (curStep >= 0 && app.engine.isPlaying()) {
+        float phx = gridPos.x + gridW * (float)curStep / totalSteps;
+        dl->AddLine(ImVec2(phx, gridPos.y + 24), ImVec2(phx, gridPos.y + 24 + gridH), ACCENT_ROSE, 2.0f);
+        dl->AddTriangleFilled(ImVec2(phx, gridPos.y + 24), ImVec2(phx - 5, gridPos.y + 34), ImVec2(phx + 5, gridPos.y + 34), ACCENT_ROSE);
+    }
+
+    // Interaction: Click to add/remove notes
+    ImGui::InvisibleButton("##pr_grid_click", ImVec2(gridW, gridH + 24));
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
+        ImVec2 mp = ImGui::GetMousePos();
+        float relX = (mp.x - gridPos.x) / gridW;
+        float relY = (mp.y - gridPos.y - 24) / gridH;
+        int step = std::clamp((int)(relX * totalSteps), 0, totalSteps - 1);
+        int note = hiNote - std::clamp((int)(relY * noteCount), 0, noteCount - 1);
+
+        // Check if note exists at this position
+        auto& notes = pat.notes[(size_t) ch];
+        int existingIdx = -1;
+        for (int i = 0; i < (int)notes.size(); ++i) {
+            if (notes[i].pitch == note && step >= notes[i].start && step < notes[i].start + notes[i].length) {
+                existingIdx = i; break;
+            }
+        }
+
+        if (existingIdx >= 0) {
+            notes.erase(notes.begin() + existingIdx);
+        } else {
+            notes.push_back(NoteEv { (uint16_t)step, (uint16_t)app.pianoRollNoteDuration, (uint8_t)note, 105 });
+            app.engine.queueLiveNote(ch, note, true, 0.8f);
+            app.engine.queueLiveNote(ch, note, false, 0.0f);
+        }
+        app.publish();
+    }
+
+    // Right-click to delete note
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+        ImVec2 mp = ImGui::GetMousePos();
+        float relX = (mp.x - gridPos.x) / gridW;
+        float relY = (mp.y - gridPos.y - 24) / gridH;
+        int step = std::clamp((int)(relX * totalSteps), 0, totalSteps - 1);
+        int note = hiNote - std::clamp((int)(relY * noteCount), 0, noteCount - 1);
+
+        auto& notes = pat.notes[(size_t) ch];
+        for (int i = 0; i < (int)notes.size(); ++i) {
+            if (notes[i].pitch == note && step >= notes[i].start && step < notes[i].start + notes[i].length) {
+                notes.erase(notes.begin() + i);
+                app.publish();
+                break;
+            }
+        }
+    }
+
+    // Dummy to reserve space
+    ImGui::Dummy(ImVec2(gridW, gridH + 24));
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+}
+
+// ============================================================================
+// VIEW: DRUM SEQUENCER (F6) — 16-step × N voices, Pattern Chaining, Probability
+// ============================================================================
+
+static void drawDrumSequencerView(App& app) {
+    int p = std::clamp(app.selectedPattern, 0, kMaxPatterns - 1);
+    PatternData& pat = app.song.patterns[(size_t) p];
+    int len = std::clamp(pat.length, 16, kMaxSteps);
+    app.drumSteps = len;
+
+    // Toolbar
+    ImGui::BeginChild("##ds_toolbar", ImVec2(0, 44), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
+
+    ImGui::TextColored(toVec4(ACCENT_ROSE), "DRUM SEQUENCER  ·  Pattern %d", p + 1);
+    ImGui::SameLine(0, SPACE_3);
+
+    if (smallButton("<")) app.selectedPattern = std::max(0, app.selectedPattern - 1);
+    ImGui::SameLine(0, 2);
+    ImGui::Text("Pat %d", p + 1);
+    ImGui::SameLine(0, 2);
+    if (smallButton(">")) app.selectedPattern = std::min(app.song.patternCount - 1, app.selectedPattern + 1);
+    ImGui::SameLine(0, 8);
+
+    ImGui::SetNextItemWidth(70);
+    if (ImGui::InputInt("##steps", &app.drumSteps)) {
+        pat.length = std::clamp(app.drumSteps, 16, kMaxSteps);
+        app.publish();
+    }
+    ImGui::SameLine(0, 8);
+
+    // Pattern chain / duplicate
+    if (button("+ Pattern", ButtonVariant::Secondary, ImVec2(90, 24)) && p + 1 < kMaxPatterns) {
+        app.song.patterns[(size_t) (p + 1)] = pat;
+        app.selectedPattern = p + 1;
+        app.song.patternCount = std::min(app.song.patternCount + 1, kMaxPatterns);
+        app.publish();
+    }
+    ImGui::SameLine(0, 4);
+    if (button("Duplicate", ButtonVariant::Secondary, ImVec2(90, 24)) && p + 1 < kMaxPatterns) {
+        app.song.patterns[(size_t) (p + 1)] = pat;
+        app.selectedPattern = p + 1;
+        app.song.patternCount = std::min(app.song.patternCount + 1, kMaxPatterns);
+        app.publish();
+    }
+    ImGui::SameLine(0, 8);
+
+    // AI Groove / Euclidean / Mutate
     static int aiSeed = 1337;
-    static int aiScale = 0;
-    static int euclidK = 5;
-    static int euclidRot = 0;
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.42f, 0.38f, 1.0f));
-    if (ImGui::SmallButton("AI GROOVE")) {
-        uint32_t rng = (uint32_t) (++aiSeed * 2654435761u);
-        const int nCh = app.engine.channelCount();
+    if (button("AI Groove", ButtonVariant::Primary, ImVec2(90, 24))) {
+        uint32_t rng = (uint32_t)(++aiSeed * 2654435761u);
+        int nCh = app.engine.channelCount();
         for (int c = 0; c < nCh; ++c) {
-            const int k = (c == 0) ? 4 : (c == 1) ? 2 : (c == 2) ? 11 : (3 + (int)(fl::xorshift32(rng) % 5));
-            const int rot = (c == 1) ? 4 : (int)(fl::xorshift32(rng) % 4);
-            const uint64_t mask = fl::bjorklundMask(k, len, rot);
+            int k = (c == 0) ? 4 : (c == 1) ? 2 : (c == 2) ? 11 : (3 + (int)(rng % 5));
+            int rot = (c == 1) ? 4 : (int)(rng % 4);
+            uint64_t mask = fl::bjorklundMask(k, len, rot);
             for (int s = 0; s < len; ++s) {
                 Step& st = pat.grid[(size_t) c][(size_t) s];
                 st.on = ((mask >> (s % 64)) & 1ULL) != 0;
-                st.velocity = st.on ? (0.65f + 0.35f * ((float)(fl::xorshift32(rng) % 100) / 100.0f)) : 0.0f;
+                st.velocity = st.on ? (0.65f + 0.35f * ((float)(rng % 100) / 100.0f)) : 0.0f;
                 if (c >= 3 && st.on) {
-                    const int raw = (int)(fl::xorshift32(rng) % 15) - 3;
-                    st.pitch = (int8_t) fl::quantizeScale(raw, aiScale);
+                    int raw = (int)(rng % 15) - 3;
+                    st.pitch = (int8_t)fl::quantizeScale(raw, 0);
                 }
+                rng = fl::xorshift32(rng);
             }
         }
         app.publish();
     }
-    ImGui::PopStyleColor();
-    ImGui::SameLine();
-    if (ImGui::SmallButton("EUCLID")) {
-        const int sel = std::clamp(app.selectedChannel, 0, app.engine.channelCount() - 1);
-        const uint64_t mask = fl::bjorklundMask(euclidK, len, euclidRot);
-        for (int s = 0; s < len; ++s) {
-            Step& st = pat.grid[(size_t) sel][(size_t) s];
-            st.on = ((mask >> (s % 64)) & 1ULL) != 0;
-            if (st.on && st.velocity <= 0.0f) st.velocity = 0.85f;
-        }
-        euclidK = (euclidK % 13) + 1;
-        app.publish();
-    }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("MUTATE")) {
-        const int sel = std::clamp(app.selectedChannel, 0, app.engine.channelCount() - 1);
-        uint32_t rng = (uint32_t) (++aiSeed * 2246822519u);
-        for (int s = 0; s < len; ++s) {
-            Step& st = pat.grid[(size_t) sel][(size_t) s];
-            if ((fl::xorshift32(rng) % 100) < 22) st.on = !st.on;
-            if (st.on) {
-                st.velocity = std::clamp(st.velocity + (((float)(fl::xorshift32(rng) % 40) - 20.0f) / 100.0f), 0.35f, 1.0f);
-                if (sel >= 3) st.pitch = (int8_t) fl::quantizeScale((int)(fl::xorshift32(rng) % 15) - 3, aiScale);
-            }
-        }
-        app.publish();
-    }
-    ImGui::SameLine();
-    static const char* kScaleNames[] = { "Min", "Dor", "Phr", "Lyd", "Hir" };
-    if (ImGui::SmallButton(kScaleNames[aiScale])) aiScale = (aiScale + 1) % 5;
-    ImGui::SameLine();
-    if (ImGui::SmallButton("CLR")) {
+    ImGui::SameLine(0, 4);
+    if (button("Clear All", ButtonVariant::Destructive, ImVec2(90, 24))) {
         for (int c = 0; c < app.engine.channelCount(); ++c) {
             for (int s = 0; s < kMaxSteps; ++s) pat.grid[(size_t) c][(size_t) s] = Step{};
         }
         app.publish();
     }
-    ImGui::SameLine();
-    if (ImGui::SmallButton("DUP") && p + 1 < kMaxPatterns) {
-        app.song.patterns[(size_t) (p + 1)] = pat;
-        app.selectedPattern = p + 1;
-        app.publish();
-    }
-    ImGui::Separator();
 
-    const int n = app.engine.channelCount();
-    const float availW = ImGui::GetContentRegionAvail().x;
-    const int showSteps = std::min(len, 16);
-    const float leftControlsW = 196.0f;
-    const float stepW = std::max(14.0f, (availW - leftControlsW - (showSteps * 2.0f)) / (float) showSteps);
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
 
-    for (int ch = 0; ch < n; ++ch) {
+    // Step Grid
+    float availW = ImGui::GetContentRegionAvail().x;
+    float availH = ImGui::GetContentRegionAvail().y;
+    float leftColW = 180.0f;
+    float stepW = std::max(22.0f, (availW - leftColW - 16) / (float)std::min(len, 32));
+    float rowH = 36.0f;
+
+    // Voice definitions
+    struct DrumVoice { const char* name; const char* shortName; ImU32 color; int basePitch; };
+    static const DrumVoice voices[] = {
+        { "Kick", "KD", ACCENT_ROSE, 36 },
+        { "Snare", "SD", 0xFFFB923C, 38 },
+        { "Closed Hat", "CH", ACCENT_CYAN, 42 },
+        { "Open Hat", "OH", ACCENT_INDIGO, 46 },
+        { "Clap", "CP", ACCENT_FUCHSIA, 39 },
+        { "Tom", "TM", ACCENT_EMERALD, 45 },
+        { "Perc", "PC", ACCENT_AMBER, 48 },
+        { "Sub 808", "S8", ACCENT_PURPLE, 35 },
+    };
+    const int voiceCount = 8;
+
+    // Left: Voice labels + controls
+    ImGui::BeginChild("##ds_voices", ImVec2(leftColW, 0), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_1));
+
+    for (int v = 0; v < voiceCount; ++v) {
+        const auto& voice = voices[v];
+        int ch = v; // Map to channel
+        if (ch >= app.engine.channelCount()) continue;
         ChannelState& cs = app.engine.channel(ch);
-        const bool sel = (ch == app.selectedChannel);
-        ImU32 chColor = kChanColors[ch];
-        ImGui::PushID(4000 + ch);
 
-        // Mute LED (red = muted, green = active)
-        if (fl::ledToggle(std::string("m" + std::to_string(ch)).c_str(), &cs.mute, ft.red, 10.0f)) {}
-        ImGui::SameLine(0, 3);
+        ImGui::PushID(v);
+        ImVec2 rowMin = ImGui::GetCursorScreenPos();
+        ImVec2 rowMax(rowMin.x + leftColW - 4, rowMin.y + rowH);
 
-        // Solo LED (orange)
-        bool solo = cs.solo;
-        if (fl::ledToggle(std::string("s" + std::to_string(ch)).c_str(), &solo, ft.orange, 10.0f)) cs.solo = solo;
-        ImGui::SameLine(0, 3);
+        // Voice color strip
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(rowMin, ImVec2(rowMin.x + 4, rowMax.y), voice.color);
 
-        // Pan knob
-        float pan = cs.pan;
-        if (fl::knob(std::string("pan" + std::to_string(ch)).c_str(), &pan, -1.0f, 1.0f, 10.0f, ft.aqua, 0.0f)) cs.pan = pan;
-        ImGui::SameLine(0, 3);
-
-        // Volume knob
-        float gain = cs.gain;
-        if (fl::knob(std::string("vol" + std::to_string(ch)).c_str(), &gain, 0.0f, 1.5f, 10.0f, ft.orange, 0.8f)) cs.gain = gain;
-        ImGui::SameLine(0, 6);
-
-        // Channel name button (colored = selected)
-        ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImGui::ColorConvertU32ToFloat4(chColor) : ImVec4(0.20f, 0.21f, 0.24f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.08f, 0.08f, 0.09f, 1.0f) : ImVec4(0.88f, 0.88f, 0.90f, 1.0f));
-        if (ImGui::Button(cs.name.c_str(), ImVec2(110.0f, 18.0f))) app.selectedChannel = ch;
-        ImGui::PopStyleColor(2);
+        // Mute/Solo
+        ImGui::SetCursorScreenPos(ImVec2(rowMin.x + 10, rowMin.y + 4));
+        bool m = cs.mute;
+        if (toggle("m", &m, ToggleStyle::LED, ACCENT_ROSE, 12)) cs.mute = m;
+        ImGui::SameLine(0, 4);
+        bool s = cs.solo;
+        if (toggle("s", &s, ToggleStyle::LED, ACCENT_AMBER, 12)) cs.solo = s;
         ImGui::SameLine(0, 8);
 
-        // Step sequencer grid (FL style)
-        ImGui::BeginGroup();
-        for (int s = 0; s < showSteps; ++s) {
+        // Voice name
+        ImGui::Text("%s", voice.shortName);
+        ImGui::SameLine(0, 8);
+
+        // Audition button
+        if (smallButton("▶")) {
+            app.engine.queueLiveNote(ch, voice.basePitch, true, 0.9f);
+            app.engine.queueLiveNote(ch, voice.basePitch, false, 0.0f);
+        }
+
+        // Fill / Clear / Shift buttons
+        ImGui::SameLine(0, 4);
+        if (smallButton("Fill")) {
+            for (int s = 0; s < len; s += 4) {
+                pat.grid[(size_t) ch][(size_t) s] = Step { true, 0, 0.9f };
+            }
+            app.publish();
+        }
+        ImGui::SameLine(0, 2);
+        if (smallButton("Clr")) {
+            for (int s = 0; s < len; ++s) pat.grid[(size_t) ch][(size_t) s] = Step{};
+            app.publish();
+        }
+        ImGui::SameLine(0, 2);
+        if (smallButton("<<")) {
+            // Shift left
+            Step tmp = pat.grid[(size_t) ch][0];
+            for (int s = 0; s < len - 1; ++s) pat.grid[(size_t) ch][s] = pat.grid[(size_t) ch][s + 1];
+            pat.grid[(size_t) ch][len - 1] = tmp;
+            app.publish();
+        }
+        ImGui::SameLine(0, 2);
+        if (smallButton(">>")) {
+            // Shift right
+            Step tmp = pat.grid[(size_t) ch][len - 1];
+            for (int s = len - 1; s > 0; --s) pat.grid[(size_t) ch][s] = pat.grid[(size_t) ch][s - 1];
+            pat.grid[(size_t) ch][0] = tmp;
+            app.publish();
+        }
+
+        ImGui::PopID();
+    }
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
+    // Right: Step grid
+    ImGui::SameLine(0, 4);
+    ImGui::BeginChild("##ds_grid", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeX | ImGuiChildFlags_AutoResizeY);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG));
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 gridPos = ImGui::GetCursorScreenPos();
+
+    // Step numbers header
+    for (int s = 0; s < len; ++s) {
+        float x = gridPos.x + s * (stepW + 2) + (s % 4 == 0 ? 4 : 0);
+        bool isBeat = (s % 4) == 0;
+        dl->AddText(ImVec2(x + stepW * 0.5f - 4, gridPos.y - 20), isBeat ? ACCENT_ROSE : TEXT_DIM,
+                    std::to_string(s + 1).c_str());
+    }
+
+    // Current step indicator
+    float playheadBeats = app.engine.positionBeats();
+    int curGlobalStep = (int)std::floor(playheadBeats * 4.0);
+    int curStep = app.songMode ? (curGlobalStep % len) : -1;
+
+    // Voice rows
+    for (int v = 0; v < voiceCount; ++v) {
+        const auto& voice = voices[v];
+        int ch = v;
+        if (ch >= app.engine.channelCount()) continue;
+
+        float y = gridPos.y + v * (rowH + 4);
+        ImVec2 rowMin(gridPos.x, y);
+        ImVec2 rowMax(gridPos.x + len * (stepW + 2) + 8, y + rowH);
+
+        // Row background (quarter grouping)
+        for (int s = 0; s < len; ++s) {
+            float x = gridPos.x + s * (stepW + 2) + (s % 4 == 0 ? 4 : 0);
+            bool isQuarter = (s / 4) % 2 == 0;
+            ImU32 bg = isQuarter ? 0xFF151923 : 0xFF0F131A;
+            dl->AddRectFilled(ImVec2(x, y), ImVec2(x + stepW, y + rowH), bg, 2.0f);
+        }
+
+        // Steps
+        for (int s = 0; s < len; ++s) {
+            float x = gridPos.x + s * (stepW + 2) + (s % 4 == 0 ? 4 : 0);
             Step& st = pat.grid[(size_t) ch][(size_t) s];
-            const bool on = st.on;
-            const bool isCur = app.engine.isPlaying() && (s == (curStep % showSteps));
-            const bool altGroup = ((s / 4) % 2) == 1;
-            ImU32 baseCol = on ? chColor : (altGroup ? 0xFF3A3A42 : 0xFF2A2A32);
-            if (isCur && !on) baseCol = 0xFF555560;
+            bool isCur = app.engine.isPlaying() && s == curStep;
 
-            // Use FL-style step button
-            ImDrawList* dl = ImGui::GetWindowDrawList();
-            ImVec2 sp = ImGui::GetCursorScreenPos();
-            ImVec2 ss(stepW, 20.0f);
-            ImGui::InvisibleButton(std::string("flstep" + std::to_string(ch) + "_" + std::to_string(s)).c_str(), ss);
-            bool clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
-            bool rightClicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            ImGui::PushID(s);
+            auto [leftClicked, rightClicked] = stepButton(s, &st.velocity, voice.color, stepW, isCur, true);
+            ImGui::PopID();
 
-            // Draw step button
-            ImU32 col = baseCol;
-            if (on) {
-                // Lit step with top highlight
-                dl->AddRectFilled(sp, ImVec2(sp.x + ss.x, sp.y + ss.y), col, 2.0f);
-                dl->AddRectFilled(sp, ImVec2(sp.x + ss.x, sp.y + ss.y * 0.4f), 0xFF4A4A52, 2.0f);  // top shine
-                // velocity indicator (small dot at bottom)
-                if (st.velocity > 0.0f) {
-                    int velH = (int)(ss.y * 0.5f * st.velocity);
-                    dl->AddRectFilled(ImVec2(sp.x + 2, sp.y + ss.y - velH - 1),
-                                      ImVec2(sp.x + ss.x - 2, sp.y + ss.y - 1), col, 1.0f);
-                }
-            } else {
-                dl->AddRectFilled(sp, ImVec2(sp.x + ss.x, sp.y + ss.y), col, 2.0f);
-            }
-            dl->AddRect(sp, ImVec2(sp.x + ss.x, sp.y + ss.y), 0xFF111113, 2.0f, 0, 1.0f);
-
-            // Current step indicator
-            if (isCur) {
-                dl->AddRect(sp, ImVec2(sp.x + ss.x, sp.y + ss.y), ft.aqua, 2.0f, 0, 2.0f);
-            }
-
-            if (clicked) {
-                st.on = !on;
+            if (leftClicked || rightClicked) {
+                st.on = st.velocity > 0.0f;
                 if (st.on && st.velocity <= 0.0f) st.velocity = 0.85f;
                 app.publish();
             }
-            if (rightClicked) {
-                st.on = false;
-                st.pitch = 0;
-                st.velocity = 0.0f;
+
+            // Audition on click
+            if (leftClicked && st.on) {
+                app.engine.queueLiveNote(ch, voice.basePitch, true, st.velocity);
+                app.engine.queueLiveNote(ch, voice.basePitch, false, 0.0f);
+            }
+        }
+
+        // Playhead marker
+        if (curStep >= 0) {
+            float px = gridPos.x + curStep * (stepW + 2) + (curStep % 4 == 0 ? 4 : 0);
+            dl->AddRect(ImVec2(px, y), ImVec2(px + stepW, y + rowH), ACCENT_ROSE, 2.0f, 0, 2.0f);
+        }
+    }
+
+    // Dummy for scroll
+    ImGui::Dummy(ImVec2(len * (stepW + 2) + 16, voiceCount * (rowH + 4) + 16));
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+}
+
+// ============================================================================
+// VIEW: SYNTH LAB (F8) — Parameter Matrix, Macro Knobs, Patch Browser, Mod Matrix
+// ============================================================================
+
+static void drawSynthLabView(App& app) {
+    int ch = app.selectedChannel;
+    ChannelState& cs = app.engine.channel(ch);
+
+    // Only show for synth channels
+    if (cs.kind != InstKind::Synth) {
+        ImGui::BeginChild("##synth_empty", ImVec2(0, 0), ImGuiChildFlags_Borders);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_1));
+        ImGui::Dummy(ImVec2(0, 60));
+        ImGui::TextColored(toVec4(TEXT_DIM), "Select a Synth channel to edit parameters");
+        ImGui::Dummy(ImVec2(0, 20));
+        if (button("Load Synth", ButtonVariant::Primary, ImVec2(120, 32))) {
+            app.engine.loadSynth(ch, 0);
+            app.publish();
+        }
+        ImGui::PopStyleColor();
+        ImGui::EndChild();
+        return;
+    }
+
+    SynthInstrument* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch));
+    if (!si) return;
+
+    // Get current patch
+    int presetIdx = si->presetIndex();
+    const auto& presets = neuronx::factoryPresets();
+    const auto& patch = presets[(size_t)std::clamp(presetIdx, 0, (int)presets.size() - 1)];
+
+    // Toolbar
+    ImGui::BeginChild("##sl_toolbar", ImVec2(0, 44), ImGuiChildFlags_Borders);
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
+
+    ImGui::TextColored(toVec4(ACCENT_PURPLE), "SYNTH LAB  ·  %s", cs.name.c_str());
+    ImGui::SameLine(0, SPACE_3);
+
+    // Preset selector
+    char presetLabel[128];
+    std::snprintf(presetLabel, sizeof(presetLabel), "%s  [%s]", patch.name.data(), patch.category.data());
+    ImGui::SetNextItemWidth(280);
+    if (ImGui::BeginCombo("##preset", presetLabel)) {
+        for (int i = 0; i < (int)presets.size(); ++i) {
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "%s  [%s]", std::string(presets[(size_t)i].name).c_str(),
+                          std::string(presets[(size_t)i].category).c_str());
+            if (ImGui::Selectable(buf, i == presetIdx)) {
+                si->loadPreset(i);
+            }
+            if (i == presetIdx) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::SameLine(0, 8);
+
+    // Test note
+    if (button("Test Note", ButtonVariant::Secondary, ImVec2(90, 24))) {
+        int testNote = (cs.basePitch % 12) + 48; // Middle-ish
+        app.engine.queueLiveNote(ch, testNote, true, 0.8f);
+        app.engine.queueLiveNote(ch, testNote, false, 0.0f);
+    }
+    ImGui::SameLine(0, 8);
+
+    // Randomize / Init
+    if (button("Randomize", ButtonVariant::Ghost, ImVec2(90, 24))) {
+        // TODO: Randomize patch
+    }
+    ImGui::SameLine(0, 4);
+    if (button("Init", ButtonVariant::Ghost, ImVec2(60, 24))) {
+        si->loadPreset(0);
+    }
+
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+
+    // Main parameter grid - 4 modules like gemini-daw
+    float availW = ImGui::GetContentRegionAvail().x;
+    float availH = ImGui::GetContentRegionAvail().y;
+    float colW = (availW - 12) / 2;
+    float rowH = (availH - 12) / 2;
+
+    // Module 1: Oscillators
+    ImGui::BeginChild("##sl_osc", ImVec2(colW, rowH), ImGuiChildFlags_Borders);
+    if (beginPanel("osc_module", "OSCILLATORS", PanelVariant::Default, Elevation::Level1)) {
+        // OSC 1 Waveform
+        static const char* waves[] = { "Saw", "Square", "Sine", "Tri" };
+        ImGui::Text("OSC 1");
+        ImGui::SameLine(0, 8);
+        for (int i = 0; i < 4; ++i) {
+            bool sel = (patch.params.osc1Wave == i);
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(ACCENT_CYAN) : toVec4(BG_ELEVATED_3));
+            if (ImGui::Button(waves[i], ImVec2(0, 24))) {
+                // si->setOsc1Type((OscillatorWaveform)i);
+            }
+            ImGui::PopStyleColor();
+            if (i < 3) ImGui::SameLine(0, 2);
+        }
+
+        // OSC 2 Waveform
+        ImGui::Dummy(ImVec2(0, 8));
+        ImGui::Text("OSC 2");
+        ImGui::SameLine(0, 8);
+        for (int i = 0; i < 4; ++i) {
+            bool sel = (patch.params.osc2Wave == i);
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(ACCENT_INDIGO) : toVec4(BG_ELEVATED_3));
+            if (ImGui::Button(waves[i], ImVec2(0, 24))) {
+                // si->setOsc2Type((OscillatorWaveform)i);
+            }
+            ImGui::PopStyleColor();
+            if (i < 3) ImGui::SameLine(0, 2);
+        }
+
+        // Knobs row
+        ImGui::Dummy(ImVec2(0, 8));
+        float k1 = patch.params.osc2Detune;
+        knob("Detune", &k1, -50, 50, 48, ACCENT_INDIGO, 0, false, "c", 0);
+        ImGui::SameLine(0, 8);
+        float k2 = patch.params.osc2Level;
+        knob("OSC 2 Mix", &k2, 0, 1, 48, ACCENT_INDIGO, 0.5f, false, "%", 2);
+        ImGui::SameLine(0, 8);
+        float k3 = patch.params.noiseLevel;
+        knob("Noise", &k3, 0, 1, 48, 0xFF38BDF8, 0, false, "%", 2);
+
+        endPanel("OSCILLATORS");
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine(0, 4);
+
+    // Module 2: Filter
+    ImGui::BeginChild("##sl_filter", ImVec2(colW, rowH), ImGuiChildFlags_Borders);
+    if (beginPanel("filter_module", "FILTER & TIMBRE", PanelVariant::Default, Elevation::Level1)) {
+        static const char* filterTypes[] = { "Lowpass", "Highpass", "Bandpass" };
+        ImGui::Text("Type");
+        ImGui::SameLine(0, 8);
+        for (int i = 0; i < 3; ++i) {
+            bool sel = (patch.params.filterType == i);
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(ACCENT_EMERALD) : toVec4(BG_ELEVATED_3));
+            if (ImGui::Button(filterTypes[i], ImVec2(0, 24))) {
+                // si->setFilterType(i);
+            }
+            ImGui::PopStyleColor();
+            if (i < 2) ImGui::SameLine(0, 2);
+        }
+
+        ImGui::Dummy(ImVec2(0, 8));
+        float f1 = patch.params.cutoff;
+        knob("Cutoff", &f1, 60, 18000, 48, ACCENT_EMERALD, 1000, true, "Hz", 0);
+        ImGui::SameLine(0, 8);
+        float f2 = patch.params.resonanceQ;
+        knob("Res Q", &f2, 0.5f, 18, 48, ACCENT_EMERALD, 1.0f, false, "", 1);
+        ImGui::SameLine(0, 8);
+        float f3 = patch.params.filterEnvFollow;
+        knob("Env Mod", &f3, -5000, 5000, 48, ACCENT_EMERALD, 0, false, "", 0);
+        ImGui::SameLine(0, 8);
+        float f4 = patch.params.distDrive;
+        knob("Drive", &f4, 0, 100, 48, ACCENT_AMBER, 15, false, "", 0);
+
+        endPanel("FILTER & TIMBRE");
+    }
+    ImGui::EndChild();
+
+    // Module 3: ADSR & LFO
+    ImGui::SameLine(0, 0);
+    ImGui::Dummy(ImVec2(4, 0));
+    ImGui::SameLine(0, 0);
+
+    ImGui::BeginChild("##sl_adsr", ImVec2(colW, rowH), ImGuiChildFlags_Borders);
+    if (beginPanel("adsr_module", "ADSR ENVELOPE & LFO", PanelVariant::Default, Elevation::Level1)) {
+        // LFO Target
+        static const char* lfoTargets[] = { "Cutoff", "Pitch", "Amp", "None" };
+        ImGui::Text("LFO →");
+        ImGui::SameLine(0, 8);
+        for (int i = 0; i < 4; ++i) {
+            bool sel = (patch.params.lfoTarget == i);
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(ACCENT_AMBER) : toVec4(BG_ELEVATED_3));
+            if (ImGui::Button(lfoTargets[i], ImVec2(0, 24))) {
+                // si->setLfoTarget(i);
+            }
+            ImGui::PopStyleColor();
+            if (i < 3) ImGui::SameLine(0, 2);
+        }
+
+        ImGui::Dummy(ImVec2(0, 8));
+        float l1 = patch.params.lfoRate;
+        knob("LFO Rate", &l1, 0.1f, 25, 48, 0xFFFBBF24, 5.5f, true, "Hz", 1);
+        ImGui::SameLine(0, 8);
+        float l2 = patch.params.lfoDepth;
+        knob("LFO Depth", &l2, 0, 100, 48, 0xFFFBBF24, 12, false, "", 0);
+
+        ImGui::Dummy(ImVec2(0, 8));
+        float a = patch.params.ampAttack;
+        knob("Attack", &a, 0.002f, 2.5f, 48, ACCENT_AMBER, 0.05f, true, "s", 3);
+        ImGui::SameLine(0, 8);
+        float d = patch.params.ampDecay;
+        knob("Decay", &d, 0.02f, 3.5f, 48, ACCENT_AMBER, 0.25f, true, "s", 2);
+        ImGui::SameLine(0, 8);
+        float s = patch.params.ampSustain;
+        knob("Sustain", &s, 0, 1, 48, ACCENT_AMBER, 0.7f, false, "%", 0);
+        ImGui::SameLine(0, 8);
+        float r = patch.params.ampRelease;
+        knob("Release", &r, 0.01f, 4.0f, 48, ACCENT_AMBER, 0.35f, true, "s", 2);
+
+        endPanel("ADSR ENVELOPE & LFO");
+    }
+    ImGui::EndChild();
+
+    ImGui::SameLine(0, 4);
+
+    // Module 4: Delay & Reverb
+    ImGui::BeginChild("##sl_fx", ImVec2(colW, rowH), ImGuiChildFlags_Borders);
+    if (beginPanel("fx_module", "SPATIAL DELAY & REVERB", PanelVariant::Default, Elevation::Level1)) {
+        float d1 = patch.params.delayTime;
+        knob("Delay Time", &d1, 0.05f, 0.85f, 48, ACCENT_PURPLE, 0.25f, false, "s", 2);
+        ImGui::SameLine(0, 8);
+        float d2 = patch.params.delayFeedback;
+        knob("Feedback", &d2, 0, 0.85f, 48, ACCENT_PURPLE, 0.3f, false, "%", 2);
+        ImGui::SameLine(0, 8);
+        float d3 = patch.params.revDecay;
+        knob("Reverb", &d3, 0.3f, 6.0f, 48, ACCENT_FUCHSIA, 2.2f, false, "s", 1);
+        ImGui::SameLine(0, 8);
+        float d4 = patch.params.revMix;
+        knob("Wet", &d4, 0, 1, 48, ACCENT_FUCHSIA, 0.3f, false, "%", 0);
+
+        endPanel("SPATIAL DELAY & REVERB");
+    }
+    ImGui::EndChild();
+}
+
+// ============================================================================
+// CHANNEL RACK (Legacy FL-style) — kept for compatibility
+// ============================================================================
+
+static void drawChannelRack(App& app, int curStep) {
+    // ... existing FL-style channel rack (simplified)
+    const int p = std::clamp(app.selectedPattern, 0, kMaxPatterns - 1);
+    PatternData& pat = app.song.patterns[(size_t) p];
+    int len = std::clamp(pat.length, 16, kMaxSteps);
+
+    ImGui::TextColored(toVec4(ACCENT_ORANGE), "CHANNEL RACK");
+    ImGui::SameLine();
+    if (smallButton("<")) app.selectedPattern = std::max(0, app.selectedPattern - 1);
+    ImGui::SameLine();
+    ImGui::Text("Pat %d", p + 1);
+    ImGui::SameLine();
+    if (smallButton(">")) app.selectedPattern = std::min(app.song.patternCount - 1, app.selectedPattern + 1);
+    ImGui::Separator();
+
+    int n = app.engine.channelCount();
+    float availW = ImGui::GetContentRegionAvail().x;
+    int showSteps = std::min(len, 16);
+    float leftW = 180.0f;
+    float stepW = std::max(14.0f, (availW - leftW) / (float)showSteps);
+
+    for (int ch = 0; ch < n; ++ch) {
+        ChannelState& cs = app.engine.channel(ch);
+        bool sel = (ch == app.selectedChannel);
+        ImU32 color = kChanColors[ch];
+        ImGui::PushID(ch);
+
+        // Mute/Solo LEDs
+        bool m = cs.mute;
+        if (toggle("m", &m, ToggleStyle::LED, ACCENT_ROSE, 10)) cs.mute = m;
+        ImGui::SameLine(0, 3);
+        bool s = cs.solo;
+        if (toggle("s", &s, ToggleStyle::LED, ACCENT_ORANGE, 10)) cs.solo = s;
+        ImGui::SameLine(0, 6);
+
+        // Pan/Vol knobs
+        float pan = cs.pan;
+        knob("pan", &pan, -1, 1, 10, ACCENT_CYAN, 0);
+        ImGui::SameLine(0, 3);
+        float gain = cs.gain;
+        knob("vol", &gain, 0, 1.5f, 10, ACCENT_ORANGE, 0.8f);
+        ImGui::SameLine(0, 6);
+
+        // Channel button
+        ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(color) : toVec4(BG_ELEVATED_2));
+        if (ImGui::Button(cs.name.c_str(), ImVec2(100, 18))) app.selectedChannel = ch;
+        ImGui::PopStyleColor();
+        ImGui::SameLine(0, 8);
+
+        // Step buttons
+        for (int s = 0; s < showSteps; ++s) {
+            Step& st = pat.grid[(size_t) ch][(size_t) s];
+            bool isCur = app.engine.isPlaying() && s == curStep;
+            ImGui::SetCursorScreenPos(ImGui::GetCursorScreenPos());
+            auto [lc, rc] = stepButton(s, &st.velocity, color, stepW, isCur, true);
+            if (lc || rc) {
+                st.on = st.velocity > 0.0f;
+                if (st.on && st.velocity <= 0.0f) st.velocity = 0.85f;
                 app.publish();
             }
-
-            if (s + 1 < showSteps) ImGui::SameLine(0, (s % 4 == 3) ? 6.0f : 2.0f);
+            if (s + 1 < showSteps) ImGui::SameLine(0, (s % 4 == 3) ? 6 : 2);
         }
-        ImGui::EndGroup();
         ImGui::PopID();
     }
 }
 
-// FL-Studio-style Mixer: vertical channel strips with peak meters + right-side FX Rack for selected channel.
-static void flMixer(App& app) {
-    const fl::Theme ft{};
-    const float availW = ImGui::GetContentRegionAvail().x;
-    const float fxRackW = std::min(300.0f, availW * 0.28f);
-    const float stripsW = std::max(200.0f, availW - fxRackW - 8.0f);
+// ============================================================================
+// MIXER — Vertical strips with peak meters + FX rack
+// ============================================================================
 
-    ImGui::BeginChild("##flmix_strips", ImVec2(stripsW, 0), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
-    const float stripW = 72.0f;
+static void drawMixer(App& app) {
+    float availW = ImGui::GetContentRegionAvail().x;
+    float availH = ImGui::GetContentRegionAvail().y;
+    float fxRackW = std::min(300.0f, availW * 0.28f);
+    float stripsW = availW - fxRackW - 8;
+
+    // Channel strips
+    ImGui::BeginChild("##mixer_strips", ImVec2(stripsW, availH), ImGuiChildFlags_None, ImGuiWindowFlags_HorizontalScrollbar);
+    float stripW = 80.0f;
+
     for (int ch = 0; ch < app.engine.channelCount(); ++ch) {
         ChannelState& cs = app.engine.channel(ch);
-        const bool sel = (ch == app.selectedChannel);
-        ImGui::PushID(9000 + ch);
-        if (ImGui::BeginChild("##fstrip", ImVec2(stripW, 0), ImGuiChildFlags_Borders)) {
-            ImGui::PushStyleColor(ImGuiCol_Button, sel ? ImGui::ColorConvertU32ToFloat4(kChanColors[ch]) : ImVec4(0.16f, 0.17f, 0.20f, 1.0f));
-            ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.08f, 0.08f, 0.09f, 1.0f) : ImVec4(0.86f, 0.86f, 0.88f, 1.0f));
-            if (ImGui::Button(cs.name.c_str(), ImVec2(stripW - 12, 18))) app.selectedChannel = ch;
+        bool sel = (ch == app.selectedChannel);
+        ImGui::PushID(ch);
+        if (ImGui::BeginChild("##strip", ImVec2(stripW, 0), ImGuiChildFlags_Borders)) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, sel ? toVec4(withAlpha(kChanColors[ch], 0.1f)) : toVec4(BG_ELEVATED_1));
+
+            // Name button
+            ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(kChanColors[ch]) : toVec4(BG_ELEVATED_2));
+            ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.08f, 0.08f, 0.09f, 1.0f) : toVec4(TEXT));
+            if (ImGui::Button(cs.name.c_str(), ImVec2(stripW - 12, 20))) app.selectedChannel = ch;
             ImGui::PopStyleColor(2);
 
-            bool active = !cs.mute;
-            if (fl::ledToggle("m", &active, ft.green, 9.0f)) cs.mute = !active;
-            ImGui::SameLine(0, 6);
-            bool solo = cs.solo;
-            if (fl::ledToggle("s", &solo, ft.orange, 9.0f)) cs.solo = solo;
-            ImGui::SameLine(0, 6);
-            float pan = cs.pan;
-            if (fl::knob("pan", &pan, -1.0f, 1.0f, 8.0f, ft.aqua, 0.0f)) cs.pan = pan;
+            // Mute/Solo
+            bool m = !cs.mute;
+            if (toggle("m", &m, ToggleStyle::LED, ACCENT_EMERALD, 12)) cs.mute = !m;
+            ImGui::SameLine(0, 4);
+            bool s = cs.solo;
+            if (toggle("s", &s, ToggleStyle::LED, ACCENT_AMBER, 12)) cs.solo = s;
+            ImGui::SameLine(0, 4);
 
-            const float meterH = std::max(50.0f, ImGui::GetContentRegionAvail().y - 4.0f);
+            // Pan
+            float pan = cs.pan;
+            knob("pan", &pan, -1, 1, 8, ACCENT_CYAN, 0);
+            cs.pan = pan;
+
+            // Fader
+            float meterH = ImGui::GetContentRegionAvail().y - 40;
             float gain = cs.gain;
-            if (ImGui::VSliderFloat("##fader", ImVec2(24, meterH), &gain, 0.0f, 1.5f, "")) cs.gain = gain;
+            if (ImGui::VSliderFloat("##fader", ImVec2(24, meterH), &gain, 0, 1.5f, "")) cs.gain = gain;
             ImGui::SameLine(0, 6);
-            const float peak = app.engine.channelMeter(ch).peak.load(std::memory_order_relaxed);
-            const float rms = app.engine.channelMeter(ch).rms.load(std::memory_order_relaxed);
-            fl::peakMeterV(ImVec2(14, meterH), peak, rms, ft.cyan);
+
+            // Meter
+            float peak = app.engine.channelMeter(ch).peak.load(std::memory_order_relaxed);
+            float rms = app.engine.channelMeter(ch).rms.load(std::memory_order_relaxed);
+            meter("", peak, rms, ImVec2(14, meterH), kChanColors[ch], MeterBallistics::Digital, 1.5f, false);
+
+            ImGui::PopStyleColor();
         }
         ImGui::EndChild();
         ImGui::PopID();
@@ -1402,46 +1588,400 @@ static void flMixer(App& app) {
     }
     ImGui::EndChild();
 
+    // FX Rack (right side)
     ImGui::SameLine(0, 8);
-    ImGui::BeginChild("##flmix_fx", ImVec2(fxRackW, 0), ImGuiChildFlags_Borders);
-    const int selCh = std::clamp(app.selectedChannel, 0, app.engine.channelCount() - 1);
-    ChannelState& scs = app.engine.channel(selCh);
-    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(ft.orange), "FX RACK: %s", scs.name.c_str());
-    ImGui::Separator();
-    for (int slot = 0; slot < kMaxFxSlots; ++slot) {
-        ImGui::PushID(9500 + slot);
-        FxParams fp = scs.fx[slot];
-        const int fk = app.fxKind[selCh][slot];
-        if (fl::ledToggle("fxon", &fp.on, ft.aqua, 9.0f)) {
-            scs.fx[slot] = fp;
-            app.engine.setFx(selCh, slot, (FxKind) fk, fp);
+    ImGui::BeginChild("##mixer_fx", ImVec2(fxRackW, 0), ImGuiChildFlags_Borders);
+    if (beginPanel("fx_rack", "FX RACK", PanelVariant::Default, Elevation::Level1)) {
+        int selCh = std::clamp(app.selectedChannel, 0, app.engine.channelCount() - 1);
+        ChannelState& scs = app.engine.channel(selCh);
+
+        for (int slot = 0; slot < kMaxFxSlots; ++slot) {
+            ImGui::PushID(slot);
+            FxParams fp = scs.fx[slot];
+            int fk = app.fxKind[selCh][slot];
+
+            bool on = fp.on;
+            if (toggle("on", &on, ToggleStyle::LED, ACCENT_CYAN, 12)) {
+                fp.on = on;
+                scs.fx[slot] = fp;
+                app.engine.setFx(selCh, slot, (FxKind)fk, fp);
+            }
+            ImGui::SameLine(0, 6);
+            ImGui::Text("%d: %s", slot + 1, kFxNames[fk]);
+            ImGui::SameLine(fxRackW - 60);
+
+            float amt = fp.a;
+            if (knob("amt", &amt, 0, 1, 8, ACCENT_ORANGE, 0.5f, false, "", 2)) {
+                fp.a = amt;
+                scs.fx[slot] = fp;
+                app.engine.setFx(selCh, slot, (FxKind)fk, fp);
+            }
+            ImGui::PopID();
         }
-        ImGui::SameLine(0, 6);
-        ImGui::Text("%d: %s", slot + 1, kFxNames[fk]);
-        ImGui::SameLine(fxRackW - 44.0f);
-        if (fl::knob("amt", &fp.a, 0.0f, 1.0f, 8.0f, ft.orange, 0.5f)) {
-            scs.fx[slot] = fp;
-            app.engine.setFx(selCh, slot, (FxKind) fk, fp);
-        }
-        ImGui::PopID();
+        endPanel("FX RACK");
     }
     ImGui::EndChild();
 }
 
+// ============================================================================
+// INSPECTOR PANEL (Right sidebar in Piano Roll view)
+// ============================================================================
+
+static void drawInspector(App& app) {
+    int ch = app.selectedChannel;
+    ChannelState& cs = app.engine.channel(ch);
+
+    if (beginPanel("inspector", "CHANNEL INSPECTOR", PanelVariant::Default, Elevation::Level1)) {
+        // Name
+        if (app.nameBufForChannel != ch) {
+            app.nameBufForChannel = ch;
+            std::snprintf(app.nameBuf, sizeof(app.nameBuf), "%s", cs.name.c_str());
+        }
+        if (textInput("Name", app.nameBuf, sizeof(app.nameBuf), nullptr, nullptr, "Channel name", true, "✏️")) {
+            cs.name = app.nameBuf;
+        }
+
+        // Instrument type
+        int kind = (int)cs.kind;
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("Instrument", &kind, kKindNames, 4)) {
+            if (kind == (int)InstKind::Synth) {
+                int preset = 0;
+                if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) preset = si->presetIndex();
+                app.engine.loadSynth(ch, preset);
+            } else if (kind == (int)InstKind::Drum) {
+                app.engine.loadDrums(ch);
+            }
+        }
+
+        // Mode
+        int mode = (int)cs.mode;
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::Combo("Mode", &mode, "Steps\0Notes\0")) cs.mode = (ChannelMode)mode;
+
+        // Base pitch
+        int base = cs.basePitch;
+        ImGui::SetNextItemWidth(-1);
+        if (ImGui::SliderInt("Base Pitch", &base, 0, 127)) cs.basePitch = base;
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", noteName(cs.basePitch).c_str());
+
+        // Gain/Pan
+        float gain = cs.gain;
+        if (slider("Gain", &gain, 0, 1.5f, "%.2f", false, 0, ACCENT_ORANGE)) cs.gain = gain;
+        float pan = cs.pan;
+        if (slider("Pan", &pan, -1, 1, "%.2f", false, 0, ACCENT_CYAN)) cs.pan = pan;
+
+        // Synth presets
+        if (cs.kind == InstKind::Synth) {
+            ImGui::SeparatorText("NEURON-X Presets");
+            const auto& presets = neuronx::factoryPresets();
+            int cur = 0;
+            if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) cur = si->presetIndex();
+            const char* curName = presets.empty() ? "?" : std::string(presets[(size_t)std::clamp(cur, 0, (int)presets.size() - 1)].name).c_str();
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("Preset", curName)) {
+                for (int i = 0; i < (int)presets.size(); ++i) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof(buf), "%s  [%s]", std::string(presets[(size_t)i].name).c_str(),
+                                  std::string(presets[(size_t)i].category).c_str());
+                    if (ImGui::Selectable(buf, i == cur)) {
+                        if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) si->loadPreset(i);
+                        else app.engine.loadSynth(ch, i);
+                    }
+                    if (i == cur) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+        }
+
+        // Sampler
+        if (cs.kind == InstKind::Sampler) {
+            ImGui::SeparatorText("Sampler");
+            ImGui::TextDisabled("%s", cs.vstPath.empty() ? "(no sample)" : cs.vstPath.c_str());
+            ImGui::InputText("Sample", app.samplePath, sizeof(app.samplePath));
+            if (ImGui::Button("Load Sample")) {
+                std::string err;
+                if (app.engine.loadSampler(ch, app.samplePath, err)) app.setStatus("Loaded: " + std::string(app.samplePath));
+                else app.setStatus("Error: " + err);
+            }
+        }
+
+        // FX Slots
+        ImGui::SeparatorText("Insert FX");
+        for (int s = 0; s < kMaxFxSlots; ++s) {
+            ImGui::PushID(s);
+            FxParams& p = cs.fx[s];
+            bool on = p.on;
+            if (ImGui::Checkbox("##fx_on", &on)) {
+                p.on = on;
+                app.engine.setFx(ch, s, (FxKind)app.fxKind[ch][s], p);
+            }
+            ImGui::SameLine();
+            int fk = app.fxKind[ch][s];
+            ImGui::SetNextItemWidth(-1);
+            if (ImGui::Combo("##fx_kind", &fk, kFxNames, 6)) {
+                app.fxKind[ch][s] = fk;
+                p.on = true;
+                app.engine.setFx(ch, s, (FxKind)fk, p);
+            }
+
+            // Param sliders
+            float v;
+            char id[32];
+            std::snprintf(id, sizeof(id), "%s##a%d", kFxLabels[fk][0], s);
+            v = p.a; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.a = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+            ImGui::SameLine();
+            std::snprintf(id, sizeof(id), "%s##b%d", kFxLabels[fk][1], s);
+            v = p.b; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.b = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+
+            std::snprintf(id, sizeof(id), "%s##c%d", kFxLabels[fk][2], s);
+            v = p.c; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.c = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+            if (kFxLabels[fk][3][0]) {
+                ImGui::SameLine();
+                std::snprintf(id, sizeof(id), "%s##d%d", kFxLabels[fk][3], s);
+                v = p.d; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.d = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+            }
+            ImGui::PopID();
+        }
+
+        // VST3 Editor
+        if (VstInstrument* vi = app.vstFor(ch)) {
+            ImGui::SeparatorText("VST3");
+            ImGui::Text("%s", vi->displayName().c_str());
+            bool hasEd = vi->vst()->hasEditor();
+            bool edOpen = app.vstWindows.count(ch);
+            if (edOpen) {
+                if (button("Close Editor", ButtonVariant::Secondary)) app.closeVstEditor(ch);
+            } else if (hasEd && button("Open Editor", ButtonVariant::Primary)) {
+                std::string err;
+                if (!app.openVstEditor(ch, err)) app.setStatus("Editor: " + err);
+            }
+        }
+
+        endPanel("CHANNEL INSPECTOR");
+    }
+}
+
+// ============================================================================
+// BROWSER PANEL (Left sidebar)
+// ============================================================================
+
+static void drawBrowser(App& app) {
+    if (beginPanel("browser", "BROWSER", PanelVariant::Default, Elevation::Level1)) {
+        ImGui::InputTextWithHint("##vst_filter", "Filter VST3...", app.vstFilter, sizeof(app.vstFilter));
+        ImGui::SameLine();
+        if (button("Rescan", ButtonVariant::Secondary, ImVec2(60, 0))) {
+            app.vstPlugins = vst3::scanRoots();
+            app.setStatus("VST3 scan: " + std::to_string(app.vstPlugins.size()) + " plugins");
+        }
+
+        ImGui::Separator();
+
+        for (size_t i = 0; i < app.vstPlugins.size(); ++i) {
+            const auto& pi = app.vstPlugins[i];
+            if (app.vstFilter[0]) {
+                std::string hay = pi.name + " " + pi.vendor;
+                std::string needle = app.vstFilter;
+                std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
+                std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+                if (hay.find(needle) == std::string::npos) continue;
+            }
+
+            ImGui::PushID((int)i);
+            ImGui::Text("%s", pi.name.c_str());
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s%s", pi.vendor.c_str(), pi.isInstrument ? " · Instrument" : "");
+            if (button("Load", ButtonVariant::Primary, ImVec2(60, 20))) {
+                std::string err;
+                if (app.loadVst(app.selectedChannel, pi, err)) app.setStatus("Loaded: " + pi.name);
+                else app.setStatus("Failed: " + err);
+            }
+            ImGui::PopID();
+        }
+
+        if (app.vstPlugins.empty()) {
+            ImGui::TextDisabled("No VST3 found in ~/.vst3, /usr/lib/vst3, /usr/local/lib/vst3");
+        }
+
+        endPanel("BROWSER");
+    }
+}
+
+// ============================================================================
+// VIRTUAL KEYBOARD (Bottom panel)
+// ============================================================================
+
+static void drawVirtualKeyboard(App& app) {
+    int ch = app.selectedChannel;
+    int lo = 48, hi = 72;
+
+    ImGui::Text("KEYBOARD  ·  Ch %d: %s", ch + 1, app.engine.channel(ch).name.c_str());
+
+    float availW = ImGui::GetContentRegionAvail().x;
+    int whites = 0;
+    for (int n = lo; n <= hi; ++n) {
+        int pc = n % 12;
+        if (!(pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10)) ++whites;
+    }
+    float ww = availW / std::max(whites, 1);
+    float wh = 80.0f;
+
+    ImVec2 origin = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    // White keys
+    int wi = 0;
+    for (int n = lo; n <= hi; ++n) {
+        int pc = n % 12;
+        bool black = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
+        if (black) continue;
+
+        ImVec2 a(origin.x + wi * ww, origin.y);
+        ImVec2 b(origin.x + (wi + 1) * ww, origin.y + wh);
+        ImU32 col = (app.heldPianoNote == n) ? kChanColors[ch] : 0xFFEDEFF2;
+        dl->AddRectFilled(a, b, col, 3.0f, ImDrawFlags_RoundCornersBottom);
+        dl->AddRect(a, b, 0xFF9AA1AD, 3.0f, ImDrawFlags_RoundCornersBottom, 1.0f);
+
+        ImGui::SetCursorScreenPos(a);
+        ImGui::PushID(n);
+        ImGui::InvisibleButton("##wk", ImVec2(ww, wh));
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+            app.heldPianoNote = n;
+            app.engine.queueLiveNote(ch, n, true, 0.9f);
+        }
+        ImGui::PopID();
+        ++wi;
+    }
+
+    // Black keys
+    wi = 0;
+    for (int n = lo; n <= hi; ++n) {
+        int pc = n % 12;
+        bool black = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
+        if (!black) { ++wi; continue; }
+
+        float bw = ww * 0.6f;
+        ImVec2 a(origin.x + wi * ww - bw * 0.5f, origin.y);
+        ImU32 col = (app.heldPianoNote == n) ? kChanColors[ch] : 0xFF17191F;
+        dl->AddRectFilled(a, ImVec2(a.x + bw, origin.y + wh * 0.62f), col, 3.0f);
+        dl->AddRect(a, ImVec2(a.x + bw, origin.y + wh * 0.62f), 0xFF33333A, 3.0f, 0, 1.0f);
+
+        ImGui::SetCursorScreenPos(a);
+        ImGui::PushID(n);
+        ImGui::InvisibleButton("##bk", ImVec2(bw, wh * 0.62f));
+        if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(0)) {
+            app.heldPianoNote = n;
+            app.engine.queueLiveNote(ch, n, true, 0.9f);
+        }
+        ImGui::PopID();
+        ++wi;
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + wh + 8));
+    if (app.heldPianoNote >= 0 && !ImGui::IsMouseDown(0)) {
+        app.engine.queueLiveNote(ch, app.heldPianoNote, false, 0.0f);
+        app.heldPianoNote = -1;
+    }
+}
+
+// ============================================================================
+// COMMAND PALETTE (Ctrl/Cmd+K)
+// ============================================================================
+
+static void drawCommandPalette(App& app) {
+    static const CommandItem commands[] = {
+        { "New Project", "Ctrl+N", "File", true },
+        { "Open Project", "Ctrl+O", "File", true },
+        { "Save Project", "Ctrl+S", "File", true },
+        { "Export WAV", "Ctrl+E", "File", true },
+        { "---", "", "", false },
+        { "Play / Stop", "Space", "Transport", true },
+        { "Record", "R", "Transport", true },
+        { "Loop Toggle", "L", "Transport", true },
+        { "Metronome", "M", "Transport", true },
+        { "---", "", "", false },
+        { "Arranger View", "F5", "View", true },
+        { "Drum Sequencer", "F6", "View", true },
+        { "Piano Roll", "F7", "View", true },
+        { "Synth Lab", "F8", "View", true },
+        { "Mixer", "F9", "View", true },
+        { "Browser", "B", "View", true },
+        { "---", "", "", false },
+        { "Undo", "Ctrl+Z", "Edit", true },
+        { "Redo", "Ctrl+Y", "Edit", true },
+        { "Quantize", "Q", "Edit", true },
+        { "Clear Pattern", "Delete", "Edit", true },
+        { "---", "", "", false },
+        { "Add Synth Channel", "Ctrl+Shift+S", "Channel", true },
+        { "Add Drum Channel", "Ctrl+Shift+D", "Channel", true },
+        { "Load VST", "Ctrl+Shift+V", "Channel", true },
+        { "---", "", "", false },
+        { "AI Groove", "G", "AI", true },
+        { "AI Melody", "Shift+G", "AI", true },
+        { "AI Sound Design", "Alt+G", "AI", true },
+    };
+
+    if (ImGui::BeginPopupModal("##cmd_palette", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static char searchBuf[256] = "";
+        ImGui::SetKeyboardFocusHere();
+        ImGui::InputTextWithHint("##search", "Type a command... (Ctrl+K)", searchBuf, sizeof(searchBuf));
+        ImGui::Separator();
+
+        ImGui::BeginChild("##cmd_list", ImVec2(480, 360));
+        const char* currentCat = nullptr;
+        for (int i = 0; i < (int)(sizeof(commands)/sizeof(commands[0])); ++i) {
+            const auto& cmd = commands[i];
+            if (!cmd.enabled) continue;
+            if (cmd.label[0] == '-') { ImGui::Separator(); continue; }
+
+            if (searchBuf[0]) {
+                std::string hay = std::string(cmd.label) + " " + (cmd.category ? cmd.category : "");
+                std::transform(hay.begin(), hay.end(), hay.begin(), ::tolower);
+                std::string needle = searchBuf;
+                std::transform(needle.begin(), needle.end(), needle.begin(), ::tolower);
+                if (hay.find(needle) == std::string::npos) continue;
+            }
+
+            if (cmd.category && currentCat != cmd.category) {
+                currentCat = cmd.category;
+                ImGui::TextDisabled("%s", currentCat);
+                ImGui::Separator();
+            }
+
+            if (ImGui::Selectable(cmd.label)) {
+                app.commandPaletteSelection = i;
+                ImGui::CloseCurrentPopup();
+            }
+            if (cmd.shortcut && cmd.shortcut[0]) {
+                ImGui::SameLine(ImGui::GetWindowWidth() - 120);
+                ImGui::TextDisabled("%s", cmd.shortcut);
+            }
+        }
+        ImGui::EndChild();
+        ImGui::EndPopup();
+    }
+}
+
+// ============================================================================
+// MAIN ENTRY
+// ============================================================================
+
 int main(int argc, char** argv) {
     (void) argc; (void) argv;
 
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) != 0) {
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
+
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 0);
 
     SDL_Window* window = SDL_CreateWindow("AXON — DAW", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                          1440, 900, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+                                          1600, 1000, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
     if (!window) { std::fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
     SDL_GLContext gl = SDL_GL_CreateContext(window);
     SDL_GL_SetSwapInterval(1);
@@ -1450,7 +1990,11 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    setupStyle();
+    io.IniFilename = "imgui.ini";
+
+    // Apply Gemini style ONCE at startup (canonical default)
+    applyGeminiStyle();
+
     ImGui_ImplSDL2_InitForOpenGL(window, gl);
     ImGui_ImplOpenGL2_Init();
 
@@ -1460,38 +2004,24 @@ int main(int argc, char** argv) {
         if (snap) app.song = *snap;
         app.selectedPattern = app.song.currentPattern;
 
-        app.engine.loadDrums(0);
-        app.engine.channel(0).name = "Kick";
-        app.engine.channel(0).basePitch = 36;
-        app.engine.loadDrums(1);
-        app.engine.channel(1).name = "Snare";
-        app.engine.channel(1).basePitch = 38;
-        app.engine.loadDrums(2);
-        app.engine.channel(2).name = "Hat";
-        app.engine.channel(2).basePitch = 42;
-        app.engine.loadSynth(3, 0);
-        app.engine.channel(3).name = "Bass";
-        app.engine.channel(3).basePitch = 36;
-        app.engine.loadSynth(4, 0);
-        app.engine.channel(4).name = "Lead";
-        app.engine.channel(4).basePitch = 60;
-        app.engine.loadSynth(5, 1);
-        app.engine.channel(5).name = "Pad";
-        app.engine.channel(5).basePitch = 60;
-        app.engine.loadSynth(6, 2);
-        app.engine.channel(6).name = "Pluck";
-        app.engine.channel(6).basePitch = 60;
-        app.engine.loadSynth(7, 3);
-        app.engine.channel(7).name = "Keys";
-        app.engine.channel(7).basePitch = 60;
+        // Default session: drums + synths
+        app.engine.loadDrums(0); app.engine.channel(0).name = "Kick"; app.engine.channel(0).basePitch = 36;
+        app.engine.loadDrums(1); app.engine.channel(1).name = "Snare"; app.engine.channel(1).basePitch = 38;
+        app.engine.loadDrums(2); app.engine.channel(2).name = "Hat"; app.engine.channel(2).basePitch = 42;
+        app.engine.loadSynth(3, 0); app.engine.channel(3).name = "Bass"; app.engine.channel(3).basePitch = 36;
+        app.engine.loadSynth(4, 0); app.engine.channel(4).name = "Lead"; app.engine.channel(4).basePitch = 60;
+        app.engine.loadSynth(5, 1); app.engine.channel(5).name = "Pad"; app.engine.channel(5).basePitch = 60;
+        app.engine.loadSynth(6, 2); app.engine.channel(6).name = "Pluck"; app.engine.channel(6).basePitch = 60;
+        app.engine.loadSynth(7, 3); app.engine.channel(7).name = "Keys"; app.engine.channel(7).basePitch = 60;
 
-        // A default FX taste on Pad (slot 2 = Reverb) so the groove is audible.
+        // Default FX on Pad (Reverb) and Bass (Delay)
         FxParams rev; rev.on = true; rev.a = 0.55f; rev.b = 0.35f; rev.c = 0.45f;
-        app.fxKind[5][2] = (int) FxKind::Reverb;
+        app.fxKind[5][2] = (int)FxKind::Reverb;
         app.engine.setFx(5, 2, FxKind::Reverb, rev);
         app.engine.channel(5).fx[2] = rev;
+
         FxParams dly; dly.on = true; dly.a = 0.35f; dly.b = 0.35f; dly.c = 0.25f;
-        app.fxKind[3][3] = (int) FxKind::Delay;
+        app.fxKind[3][3] = (int)FxKind::Delay;
         app.engine.setFx(3, 3, FxKind::Delay, dly);
         app.engine.channel(3).fx[3] = dly;
     }
@@ -1500,7 +2030,7 @@ int main(int argc, char** argv) {
     const bool alsaOk = app.startAudio(audioErr);
     if (alsaOk) {
         app.setStatus("audio: " + app.audio.deviceName() + " @ " +
-                      std::to_string((int) app.audio.sampleRate()) + " Hz, period " +
+                      std::to_string((int)app.audio.sampleRate()) + " Hz, period " +
                       std::to_string(app.audio.periodFrames()));
     } else {
         app.setStatus(audioErr);
@@ -1510,8 +2040,6 @@ int main(int argc, char** argv) {
     if (!app.vstPlugins.empty())
         app.setStatus(std::string(app.status) + " · VST3: " + std::to_string(app.vstPlugins.size()) + " found");
 
-    UiState ui;
-    bool quit = false;
     static const SDL_Scancode kComputerKeys[] = {
         SDL_SCANCODE_A, SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_E, SDL_SCANCODE_D,
         SDL_SCANCODE_F, SDL_SCANCODE_T, SDL_SCANCODE_G, SDL_SCANCODE_Y, SDL_SCANCODE_H,
@@ -1520,6 +2048,7 @@ int main(int argc, char** argv) {
     };
     constexpr int kComputerBase = 60;
 
+    bool quit = false;
     while (!quit) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -1544,30 +2073,63 @@ int main(int argc, char** argv) {
             else if (ev.type == SDL_WINDOWEVENT && ev.window.event == SDL_WINDOWEVENT_CLOSE &&
                      ev.window.windowID == SDL_GetWindowID(window)) quit = true;
             else if (ev.type == SDL_KEYDOWN && !ev.key.repeat && !io.WantTextInput) {
-                if (ev.key.keysym.scancode == SDL_SCANCODE_F2) {
-                    ui.flLayout = !ui.flLayout;
-                    app.setStatus(ui.flLayout ? "layout: FL Studio style" : "layout: AXON style");
-                }
-                else if (ev.key.keysym.scancode == SDL_SCANCODE_F5) ui.showPlaylist = !ui.showPlaylist;
-                else if (ev.key.keysym.scancode == SDL_SCANCODE_F6) ui.showChannelRack = !ui.showChannelRack;
-                else if (ev.key.keysym.scancode == SDL_SCANCODE_F7) ui.showPianoRoll = !ui.showPianoRoll;
-                else if (ev.key.keysym.scancode == SDL_SCANCODE_F8) ui.showBrowser = !ui.showBrowser;
-                else if (ev.key.keysym.scancode == SDL_SCANCODE_F9) ui.showMixer = !ui.showMixer;
+                bool ctrl = io.KeyCtrl;
+                bool shift = io.KeyShift;
+                bool alt = io.KeyAlt;
+
+                // View switches
+                if (ev.key.keysym.scancode == SDL_SCANCODE_F5) app.currentView = App::View::Arranger;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_F6) app.currentView = App::View::DrumSequencer;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_F7) app.currentView = App::View::PianoRoll;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_F8) app.currentView = App::View::SynthLab;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_F9) app.showMixer = !app.showMixer;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_B) app.showBrowser = !app.showBrowser;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_F10) app.songMode = !app.songMode;
+
+                // Transport
                 else if (ev.key.keysym.scancode == SDL_SCANCODE_SPACE) {
-                    if (app.engine.isPlaying()) app.engine.stop();
-                    else app.engine.play();
-                } else {
-                    for (int i = 0; i < (int) (sizeof(kComputerKeys) / sizeof(kComputerKeys[0])); ++i) {
+                    if (app.engine.isPlaying()) app.engine.stop(); else app.engine.play();
+                }
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_R && !ctrl) {
+                    app.engine.toggleRecord(!app.engine.recording());
+                }
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_L) app.loopEnabled = !app.loopEnabled;
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_M) app.metronomeEnabled = !app.metronomeEnabled;
+
+                // File ops
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_S && ctrl) {
+                    std::string err; app.saveProject(app.projectPath, err);
+                    app.setStatus(err.empty() ? "Saved" : "Save failed: " + err);
+                }
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_O && ctrl) {
+                    std::string err; app.loadProject(app.projectPath, err);
+                    app.setStatus(err.empty() ? "Loaded" : "Load failed: " + err);
+                }
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_E && ctrl) {
+                    std::string err; app.exportWav(app.exportPath, err);
+                    app.setStatus(err.empty() ? "Exported" : "Export failed: " + err);
+                }
+
+                // Command palette
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_K && ctrl) {
+                    app.showCommandPalette = true;
+                    ImGui::OpenPopup("##cmd_palette");
+                }
+
+                // Computer keyboard piano
+                else {
+                    for (int i = 0; i < (int)(sizeof(kComputerKeys)/sizeof(kComputerKeys[0])); ++i) {
                         if (ev.key.keysym.scancode == kComputerKeys[i]) {
-                            const int note = kComputerBase + i;
-                            app.heldComputerNotes[(int) ev.key.keysym.scancode] = note;
+                            int note = kComputerBase + i;
+                            app.heldComputerNotes[(int)ev.key.keysym.scancode] = note;
                             app.engine.queueLiveNote(app.selectedChannel, note, true, 0.9f);
                             break;
                         }
                     }
                 }
-            } else if (ev.type == SDL_KEYUP) {
-                auto it = app.heldComputerNotes.find((int) ev.key.keysym.scancode);
+            }
+            else if (ev.type == SDL_KEYUP) {
+                auto it = app.heldComputerNotes.find((int)ev.key.keysym.scancode);
                 if (it != app.heldComputerNotes.end()) {
                     app.engine.queueLiveNote(app.selectedChannel, it->second, false, 0.0f);
                     app.heldComputerNotes.erase(it);
@@ -1575,14 +2137,10 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Apply pending VST editor resizes (from plugin UI thread)
+        // Apply pending VST editor resizes
         {
             std::map<int, std::pair<int, int>> pending;
-            {
-                std::lock_guard<std::mutex> lk(app.resizeMutex);
-                pending = std::move(app.pendingResizes);
-                app.pendingResizes.clear();
-            }
+            { std::lock_guard<std::mutex> lk(app.resizeMutex); pending = std::move(app.pendingResizes); app.pendingResizes.clear(); }
             for (auto& [ch, sz] : pending) {
                 auto it = app.vstWindows.find(ch);
                 if (it != app.vstWindows.end()) {
@@ -1598,38 +2156,87 @@ int main(int argc, char** argv) {
         ImGui::NewFrame();
 
         const ImVec2 disp = ImGui::GetIO().DisplaySize;
+        const bool playing = app.engine.isPlaying();
+        const bool rec = app.engine.recording();
+
+        // Update arranger playhead
+        double posBeats = app.engine.positionBeats();
+        int totalSteps = app.song.loopBars * 16;
+        int curGlobalStep = (int)std::floor(posBeats * 4.0);
+        app.arrangerPlayhead = (totalSteps > 0) ? (float)(curGlobalStep % totalSteps) / totalSteps : 0.0f;
+
+        // =============== MAIN WINDOW ===============
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(disp);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::Begin("AXON", nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_MenuBar);
 
-        const fl::Theme ft{};
-        const bool playing = app.engine.isPlaying();
-        const bool rec = app.engine.recording();
+        // ========== MENU BAR ==========
+        if (ImGui::BeginMenuBar()) {
+            if (ImGui::BeginMenu("File")) {
+                if (ImGui::MenuItem("New", "Ctrl+N")) { app.song = Snapshot{}; app.song.patternCount = 1; app.publish(); }
+                if (ImGui::MenuItem("Open...", "Ctrl+O")) { std::string err; app.loadProject(app.projectPath, err); }
+                if (ImGui::MenuItem("Save", "Ctrl+S")) { std::string err; app.saveProject(app.projectPath, err); }
+                if (ImGui::MenuItem("Export WAV...", "Ctrl+E")) { std::string err; app.exportWav(app.exportPath, err); }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Quit")) quit = true;
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Edit")) {
+                if (ImGui::MenuItem("Undo", "Ctrl+Z")) { /* TODO */ }
+                if (ImGui::MenuItem("Redo", "Ctrl+Y")) { /* TODO */ }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Quantize", "Q")) { /* TODO */ }
+                if (ImGui::MenuItem("Clear Pattern", "Del")) { /* TODO */ }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("View")) {
+                ImGui::MenuItem("Arranger", "F5", (bool*)&(int&)app.currentView, (int)App::View::Arranger);
+                ImGui::MenuItem("Drum Sequencer", "F6", (bool*)&(int&)app.currentView, (int)App::View::DrumSequencer);
+                ImGui::MenuItem("Piano Roll", "F7", (bool*)&(int&)app.currentView, (int)App::View::PianoRoll);
+                ImGui::MenuItem("Synth Lab", "F8", (bool*)&(int&)app.currentView, (int)App::View::SynthLab);
+                ImGui::Separator();
+                ImGui::MenuItem("Mixer", "F9", &app.showMixer);
+                ImGui::MenuItem("Browser", "B", &app.showBrowser);
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("AI")) {
+                if (ImGui::MenuItem("Generate Groove", "G")) { /* TODO */ }
+                if (ImGui::MenuItem("Generate Melody", "Shift+G")) { /* TODO */ }
+                if (ImGui::MenuItem("Design Sound", "Alt+G")) { /* TODO */ }
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("Help")) {
+                if (ImGui::MenuItem("Command Palette...", "Ctrl+K")) { app.showCommandPalette = true; ImGui::OpenPopup("##cmd_palette"); }
+                if (ImGui::MenuItem("Keyboard Shortcuts")) { /* TODO */ }
+                if (ImGui::MenuItem("About AXON")) { /* TODO */ }
+                ImGui::EndMenu();
+            }
+            ImGui::EndMenuBar();
+        }
 
-        // ================= TOP TRANSPORT BAR (Gemini style) =================
+        // ========== TOP TRANSPORT BAR ==========
         {
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6, 4));
             ImGui::BeginChild("##transport", ImVec2(0, 56), ImGuiChildFlags_Borders);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, fl::toVec4(ft.panelAlt));
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
 
-            // Left: Branding + transport
+            // Left: Brand + Transport
             ImGui::BeginGroup();
             {
                 ImDrawList* dl = ImGui::GetWindowDrawList();
                 ImVec2 bp = ImGui::GetCursorScreenPos();
-                dl->AddRectFilled(bp, ImVec2(bp.x + 30, bp.y + 30), ft.cyan, 6.0f);
-                ImGui::Dummy(ImVec2(30, 30));
+                dl->AddRectFilled(bp, ImVec2(bp.x + 36, bp.y + 36), ACCENT_CYAN, 8.0f);
+                ImGui::Dummy(ImVec2(36, 36));
                 ImGui::SameLine(0, 8);
 
                 ImGui::BeginGroup();
-                ImGui::TextColored(fl::toVec4(ft.cyan), "AXON");
+                ImGui::TextColored(toVec4(ACCENT_CYAN), "AXON");
                 ImGui::SameLine();
-                ImGui::TextColored(fl::toVec4(ft.amber), "GODLIKE");
-                ImGui::TextDisabled((std::string("v0.2  ·  ") + app.projectPath).c_str());
+                ImGui::TextColored(toVec4(ACCENT_AMBER), "GODLIKE");
+                ImGui::TextDisabled("%s", app.projectPath);
                 ImGui::EndGroup();
             }
             ImGui::EndGroup();
@@ -1639,45 +2246,46 @@ int main(int argc, char** argv) {
             // Transport controls
             ImGui::BeginGroup();
             {
-                ImGui::PushStyleColor(ImGuiCol_Button, fl::toVec4(ft.panelDeep));
-                if (ImGui::Button("■", ImVec2(32, 32))) app.engine.stop();
+                ImGui::PushStyleColor(ImGuiCol_Button, toVec4(BG_ELEVATED_3));
+                if (ImGui::Button("■", ImVec2(36, 36))) app.engine.stop();
                 ImGui::PopStyleColor();
                 ImGui::SameLine(0, 4);
 
-                ImGui::PushStyleColor(ImGuiCol_Button, playing ? fl::toVec4(ft.emerald) : fl::toVec4(ft.cyan));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, playing ? fl::toVec4(ft.emerald) : fl::toVec4(ft.cyan));
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, playing ? fl::toVec4(ft.emerald) : fl::toVec4(ft.cyan));
-                if (ImGui::Button(playing ? "❚❚" : "▶", ImVec2(40, 32))) {
+                ImGui::PushStyleColor(ImGuiCol_Button, playing ? toVec4(ACCENT_EMERALD) : toVec4(ACCENT_CYAN));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, playing ? toVec4(ACCENT_EMERALD) : toVec4(ACCENT_CYAN));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, playing ? toVec4(ACCENT_EMERALD) : toVec4(ACCENT_CYAN));
+                if (ImGui::Button(playing ? "❚❚" : "▶", ImVec2(44, 36))) {
                     if (playing) app.engine.stop(); else app.engine.play();
                 }
                 ImGui::PopStyleColor(3);
                 ImGui::SameLine(0, 4);
 
-                ImGui::PushStyleColor(ImGuiCol_Button, rec ? fl::toVec4(ft.rose) : fl::toVec4(ft.panelDeep));
-                if (ImGui::Button("●", ImVec2(32, 32))) app.engine.toggleRecord(!rec);
+                ImGui::PushStyleColor(ImGuiCol_Button, rec ? toVec4(ACCENT_ROSE) : toVec4(BG_ELEVATED_3));
+                if (ImGui::Button("●", ImVec2(36, 36))) app.engine.toggleRecord(!rec);
                 ImGui::PopStyleColor();
-                ImGui::SameLine(0, 8);
+                ImGui::SameLine(0, 4);
 
-                ImGui::PushStyleColor(ImGuiCol_Button, ui.songMode ? fl::toVec4(ft.cyan) : fl::toVec4(ft.panelDeep));
-                if (ImGui::Button("↻", ImVec2(32, 32))) { ui.songMode = !ui.songMode; }
+                ImGui::PushStyleColor(ImGuiCol_Button, app.loopEnabled ? toVec4(ACCENT_CYAN) : toVec4(BG_ELEVATED_3));
+                if (ImGui::Button("↻", ImVec2(36, 36))) app.loopEnabled = !app.loopEnabled;
+                ImGui::PopStyleColor();
+                ImGui::SameLine(0, 4);
+
+                ImGui::PushStyleColor(ImGuiCol_Button, app.metronomeEnabled ? toVec4(ACCENT_AMBER) : toVec4(BG_ELEVATED_3));
+                if (ImGui::Button("♪", ImVec2(36, 36))) app.metronomeEnabled = !app.metronomeEnabled;
                 ImGui::PopStyleColor();
             }
             ImGui::EndGroup();
 
             ImGui::SameLine(0, 16);
 
-            // Position: Bar:Beat:Step
+            // Position display
             {
-                const double posBeats = app.engine.positionBeats();
-                const int bars = (int)(posBeats / 4.0) + 1;
-                const int beats = ((int)std::floor(posBeats) % 4) + 1;
-                const int curGlobalStep = (int)std::floor(posBeats * 4.0);
-                const PatternData& curPat = app.song.patterns[(size_t) std::clamp(app.song.currentPattern, 0, kMaxPatterns - 1)];
-                const int patLen = std::max(16, curPat.length);
-                const int curStep = playing && ui.songMode ? (curGlobalStep % patLen) : -1;
+                int bars = (int)(posBeats / 4.0) + 1;
+                int beats = ((int)std::floor(posBeats) % 4) + 1;
+                int step = (curGlobalStep % 16) + 1;
 
                 ImGui::BeginGroup();
-                ImGui::TextColored(fl::toVec4(ft.cyan), "%02d:%02d.%02d", bars, beats, curStep >= 0 ? (curStep % 16) + 1 : 0);
+                ImGui::TextColored(toVec4(ACCENT_CYAN), "%02d:%02d.%02d", bars, beats, step);
                 ImGui::SameLine(0, 8);
                 ImGui::PushItemWidth(60);
                 int patSel = app.selectedPattern + 1;
@@ -1691,214 +2299,193 @@ int main(int argc, char** argv) {
 
             ImGui::SameLine(0, 16);
 
-            // BPM + Tap
+            // BPM
             {
-                float bpm = (float) app.song.bpm;
+                float bpm = (float)app.song.bpm;
                 ImGui::BeginGroup();
                 ImGui::TextDisabled("BPM");
                 ImGui::PushItemWidth(70);
-                if (ImGui::DragFloat("##bpm", &bpm, 0.5f, 20.0f, 320.0f, "%.0f")) {
-                    app.song.bpm = bpm;
-                    app.publish();
+                if (ImGui::DragFloat("##bpm", &bpm, 0.5f, 20, 320, "%.0f")) {
+                    app.song.bpm = bpm; app.publish();
                 }
                 ImGui::PopItemWidth();
                 ImGui::SameLine(0, 4);
-                if (ImGui::Button("Tap", ImVec2(34, 0))) {
-                    // tap tempo placeholder
+                static std::vector<double> tapTimes;
+                if (ImGui::Button("Tap", ImVec2(36, 0))) {
+                    double now = ImGui::GetTime();
+                    tapTimes.push_back(now);
+                    if (tapTimes.size() > 4) tapTimes.erase(tapTimes.begin());
+                    if (tapTimes.size() >= 2) {
+                        double sum = 0;
+                        for (size_t i = 1; i < tapTimes.size(); ++i) sum += tapTimes[i] - tapTimes[i-1];
+                        double avg = sum / (tapTimes.size() - 1);
+                        app.song.bpm = (float)std::clamp(60.0 / avg, 40.0, 300.0);
+                        app.publish();
+                    }
                 }
                 ImGui::EndGroup();
             }
 
             ImGui::SameLine(0, 24);
 
-            // Master volume knob + meter (right side)
+            // Master volume + meter
             {
                 float master = app.engine.masterGain();
                 ImGui::BeginGroup();
-                if (fl::knob("master", &master, 0.0f, 2.0f, 26.0f, ft.orange, 0.85f)) app.engine.setMasterGain(master);
+                if (knob("master", &master, 0, 2, 28, ACCENT_ORANGE, 0.85f, false, "", 2)) app.engine.setMasterGain(master);
                 ImGui::SameLine(0, 6);
-                const float mPeak = app.engine.masterMeter().peak.load(std::memory_order_relaxed);
-                const float mRms = app.engine.masterMeter().rms.load(std::memory_order_relaxed);
-                fl::peakMeterV(ImVec2(10, 26), mPeak, mRms, ft.cyan);
+                float mPeak = app.engine.masterMeter().peak.load(std::memory_order_relaxed);
+                float mRms = app.engine.masterMeter().rms.load(std::memory_order_relaxed);
+                meter("", mPeak, mRms, ImVec2(10, 28), ACCENT_CYAN, MeterBallistics::Digital, 1.5f, false);
                 ImGui::EndGroup();
             }
 
             ImGui::SameLine(0, 16);
 
-            // Right: AI Copilot + Export + Save/Load
+            // Right: AI Copilot, Export, Save/Load
             ImGui::BeginGroup();
             {
-                ImGui::PushStyleColor(ImGuiCol_Button, fl::toVec4(ft.purple));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, fl::toVec4(ft.purple));
-                if (ImGui::Button("✨ Copilot", ImVec2(72, 30))) {
-                    // copilot placeholder
-                }
+                ImGui::PushStyleColor(ImGuiCol_Button, toVec4(ACCENT_PURPLE));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, toVec4(ACCENT_PURPLE));
+                if (ImGui::Button("✨ Copilot", ImVec2(80, 32))) { /* TODO */ }
                 ImGui::PopStyleColor(2);
                 ImGui::SameLine(0, 6);
 
-                if (ImGui::Button("Export WAV", ImVec2(64, 30))) {
-                    std::string err;
-                    app.setStatus(app.exportWav(app.exportPath, err) ? "exported " + std::string(app.exportPath)
-                                                                     : "export failed: " + err);
+                if (button("Export WAV", ButtonVariant::Secondary, ImVec2(90, 32))) {
+                    std::string err; app.exportWav(app.exportPath, err);
+                    app.setStatus(err.empty() ? "Exported" : "Failed: " + err);
                 }
                 ImGui::SameLine(0, 6);
 
-                if (ImGui::Button("Save", ImVec2(44, 30))) {
-                    std::string err;
-                    app.setStatus(app.saveProject(app.projectPath, err) ? "saved " + std::string(app.projectPath)
-                                                                        : "save failed: " + err);
+                if (button("Save", ButtonVariant::Secondary, ImVec2(50, 32))) {
+                    std::string err; app.saveProject(app.projectPath, err);
+                    app.setStatus(err.empty() ? "Saved" : "Failed: " + err);
                 }
                 ImGui::SameLine(0, 4);
-                if (ImGui::Button("Load", ImVec2(44, 30))) {
-                    std::string err;
-                    app.setStatus(app.loadProject(app.projectPath, err) ? "loaded " + std::string(app.projectPath)
-                                                                        : "load failed: " + err);
+                if (button("Load", ButtonVariant::Ghost, ImVec2(50, 32))) {
+                    std::string err; app.loadProject(app.projectPath, err);
+                    app.setStatus(err.empty() ? "Loaded" : "Failed: " + err);
                 }
             }
             ImGui::EndGroup();
 
             ImGui::PopStyleColor();
             ImGui::EndChild();
-            ImGui::PopStyleVar();
         }
 
-        // ================= SUB-HEADER: VIEW TABS =================
+        // ========== SUB-HEADER: VIEW TABS ==========
         {
-            ImGui::BeginChild("##subheader", ImVec2(0, 34), ImGuiChildFlags_Borders);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, fl::toVec4(ft.panelAlt));
+            ImGui::BeginChild("##subheader", ImVec2(0, 40), ImGuiChildFlags_Borders);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
+
+            static const char* viewNames[] = { "Arranger", "Drums", "Piano Roll", "Synth Lab" };
+            static const ImU32 viewColors[] = { ACCENT_CYAN, ACCENT_ROSE, ACCENT_INDIGO, ACCENT_PURPLE };
+            static const App::View viewEnums[] = { App::View::Arranger, App::View::DrumSequencer, App::View::PianoRoll, App::View::SynthLab };
 
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4, 2));
-            const char* tabs[] = { "Arranger", "Piano Roll", "Drums", "Synth" };
-            ImU32 tabColors[] = { ft.cyan, ft.indigo, ft.rose, ft.purple };
-            int activeView = ui.showPianoRoll ? 1 : (ui.showChannelRack ? 0 : 0);
             for (int i = 0; i < 4; ++i) {
-                bool sel = (i == activeView);
-                ImGui::PushStyleColor(ImGuiCol_Button, sel ? fl::toVec4(tabColors[i]) : fl::toVec4(ft.panelDeep));
-                ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.08f, 0.08f, 0.09f, 1.0f) : fl::toVec4(ft.textDim));
-                if (ImGui::Button(tabs[i], ImVec2(0, 0))) {
-                    if (i == 0) { ui.showChannelRack = true; ui.showPianoRoll = false; }
-                    if (i == 1) { ui.showPianoRoll = true; ui.showChannelRack = false; }
-                }
+                bool sel = (app.currentView == viewEnums[i]);
+                ImGui::PushStyleColor(ImGuiCol_Button, sel ? toVec4(viewColors[i]) : toVec4(BG_ELEVATED_3));
+                ImGui::PushStyleColor(ImGuiCol_Text, sel ? ImVec4(0.08f, 0.08f, 0.09f, 1.0f) : toVec4(TEXT_DIM));
+                if (ImGui::Button(viewNames[i], ImVec2(0, 30))) app.currentView = viewEnums[i];
                 ImGui::PopStyleColor(2);
-                if (i < 3) ImGui::SameLine(0, 6);
+                if (i < 3) ImGui::SameLine(0, 4);
             }
             ImGui::PopStyleVar();
 
             ImGui::SameLine(0, 20);
 
-            // Active track info (right side)
+            // Active track indicator
             ImGui::BeginGroup();
-            {
-                const ChannelState& cs = app.engine.channel(app.selectedChannel);
-                ImVec2 cp = ImGui::GetCursorScreenPos();
-                ImDrawList* dl = ImGui::GetWindowDrawList();
-                dl->AddCircleFilled(ImVec2(cp.x + 4, cp.y + 10), 4, kChanColors[app.selectedChannel]);
-                ImGui::SameLine(0, 6);
-                ImGui::Text("%s", cs.name.c_str());
-                ImGui::SameLine(0, 8);
-                ImGui::TextDisabled("[%d]", app.selectedChannel + 1);
-            }
+            ChannelState& cs = app.engine.channel(app.selectedChannel);
+            ImVec2 cp = ImGui::GetCursorScreenPos();
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddCircleFilled(ImVec2(cp.x + 6, cp.y + 16), 6, kChanColors[app.selectedChannel]);
+            ImGui::SameLine(0, 10);
+            ImGui::Text("%s", cs.name.c_str());
+            ImGui::SameLine(0, 8);
+            ImGui::TextDisabled("[Ch %d]", app.selectedChannel + 1);
             ImGui::EndGroup();
 
             ImGui::PopStyleColor();
             ImGui::EndChild();
         }
 
-        // ================= MAIN WORKSPACE =================
+        // ========== MAIN WORKSPACE ==========
         {
-            const float mainH = disp.y - 56 - 34 - 90;
-            const float browserW = ui.showBrowser ? 220.0f : 0.0f;
-            const float pianoW = ui.showPianoRoll ? std::max(340.0f, disp.x * 0.28f) : 0.0f;
-            const float centerW = std::max(300.0f, disp.x - browserW - pianoW - 24.0f);
+            float mainH = disp.y - 56 - 40 - (app.showMixer ? 140 : 0) - 4;
+            float browserW = app.showBrowser ? 280.0f : 0.0f;
+            float rightSidebarW = (app.currentView == App::View::PianoRoll) ? 320.0f : 0.0f;
+            float centerW = disp.x - browserW - rightSidebarW - 12;
 
             ImGui::BeginChild("##workspace", ImVec2(0, mainH), ImGuiChildFlags_None);
 
-            if (ui.showBrowser) {
+            // Left: Browser
+            if (app.showBrowser) {
                 ImGui::BeginChild("##browser", ImVec2(browserW, 0), ImGuiChildFlags_Borders);
-                fl::sectionHeader("BROWSER", ft.orange);
-                browser(app);
+                drawBrowser(app);
                 ImGui::EndChild();
-                ImGui::SameLine(0, 6);
+                ImGui::SameLine(0, 4);
             }
 
-            if (ui.showPlaylist || ui.showChannelRack) {
-                ImGui::BeginChild("##center", ImVec2(centerW, 0), ImGuiChildFlags_None);
-                {
-                    if (ui.showPlaylist) {
-                        const float plH = ui.showChannelRack ? mainH * 0.40f : mainH;
-                        ImGui::BeginChild("##playlist", ImVec2(0, plH), ImGuiChildFlags_Borders);
-                        fl::sectionHeader("PLAYLIST", ft.cyan);
-                        playlistUi(app);
-                        ImGui::EndChild();
-                    }
-                    if (ui.showChannelRack) {
-                        ImGui::BeginChild("##rack", ImVec2(0, 0), ImGuiChildFlags_Borders);
-                        fl::sectionHeader("CHANNEL RACK", ft.orange);
-                        flChannelRack(app, -1);
-                        ImGui::EndChild();
-                    }
-                }
-                ImGui::EndChild();
-                if (ui.showPianoRoll) ImGui::SameLine(0, 6);
+            // Center: Current View
+            ImGui::BeginChild("##center_view", ImVec2(centerW, 0), ImGuiChildFlags_None);
+            switch (app.currentView) {
+                case App::View::Arranger: drawArrangerView(app); break;
+                case App::View::DrumSequencer: drawDrumSequencerView(app); break;
+                case App::View::PianoRoll: drawPianoRollView(app); break;
+                case App::View::SynthLab: drawSynthLabView(app); break;
             }
+            ImGui::EndChild();
 
-            if (ui.showPianoRoll) {
-                ImGui::BeginChild("##pianoroll", ImVec2(pianoW, 0), ImGuiChildFlags_Borders);
-                if (ImGui::BeginTabBar("##righttabs")) {
-                    if (ImGui::BeginTabItem("Piano Roll")) {
-                        pianoRoll(app, ui);
-                        ImGui::EndTabItem();
-                    }
-                    if (ImGui::BeginTabItem("Inspector")) {
-                        inspector(app);
-                        ImGui::EndTabItem();
-                    }
-                    if (ImGui::BeginTabItem("Keys")) {
-                        pianoWidget(app);
-                        ImGui::EndTabItem();
-                    }
-                    ImGui::EndTabBar();
-                }
+            // Right sidebar (Inspector for Piano Roll)
+            if (rightSidebarW > 0) {
+                ImGui::SameLine(0, 4);
+                ImGui::BeginChild("##right_sidebar", ImVec2(rightSidebarW, 0), ImGuiChildFlags_Borders);
+                drawInspector(app);
                 ImGui::EndChild();
             }
 
             ImGui::EndChild();
         }
 
-        // ================= BOTTOM: KEYBOARD + MIXER =================
-        {
-            ImGui::BeginChild("##bottom", ImVec2(0, 90), ImGuiChildFlags_Borders);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, fl::toVec4(ft.panelAlt));
-
-            ImGui::BeginChild("##keyboard", ImVec2(std::min(520.0f, disp.x * 0.36f), 0), ImGuiChildFlags_Borders);
-            pianoWidget(app);
-            ImGui::EndChild();
-            ImGui::SameLine();
-
-            float mixerAvail = ImGui::GetContentRegionAvail().x;
-            ImGui::BeginChild("##mixer", ImVec2(mixerAvail, 0), ImGuiChildFlags_Borders);
-            fl::sectionHeader("MIXER", ft.aqua);
-            ImGui::SameLine();
-            if (ImGui::SmallButton(ui.showMixer ? "hide" : "show")) ui.showMixer = !ui.showMixer;
-            if (ui.showMixer) mixerStrip(app);
-            ImGui::EndChild();
-
+        // ========== BOTTOM: MIXER / KEYBOARD ==========
+        if (app.showMixer) {
+            ImGui::BeginChild("##bottom_mixer", ImVec2(0, 140), ImGuiChildFlags_Borders);
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
+            drawMixer(app);
             ImGui::PopStyleColor();
             ImGui::EndChild();
         }
 
+        // Virtual keyboard (always visible, compact)
+        ImGui::BeginChild("##keyboard", ImVec2(0, 100), ImGuiChildFlags_Borders);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, toVec4(BG_ELEVATED_2));
+        drawVirtualKeyboard(app);
+        ImGui::PopStyleColor();
+        ImGui::EndChild();
+
+        // Status bar
         ImGui::Separator();
-        ImGui::TextDisabled("%s | audio: %s%s @ %d Hz period %d | space = play/stop  F5-F9 panels  F10 Song/Pattern",
+        ImGui::TextDisabled("%s | audio: %s%s @ %d Hz period %d | Space=Play/Stop  F5-F8 Views  F9 Mixer  F10 Song/Pattern  B Browser  Ctrl+K Commands",
                             app.status,
                             app.audio.running() ? app.audio.deviceName().c_str() : "(silent pump)",
                             app.audioAlive() ? "" : " [OFF]",
-                            (int) app.engine.sampleRate(), app.audio.periodFrames());
+                            (int)app.engine.sampleRate(), app.audio.periodFrames());
 
         ImGui::PopStyleVar();
         ImGui::End();
+
+        // Command Palette
+        if (app.showCommandPalette) {
+            ImGui::OpenPopup("##cmd_palette");
+            app.showCommandPalette = false;
+        }
+        drawCommandPalette(app);
+
         ImGui::Render();
-        glViewport(0, 0, (GLsizei) disp.x, (GLsizei) disp.y);
-        glClearColor(0.045f, 0.05f, 0.06f, 1.0f);
+        glViewport(0, 0, (GLsizei)disp.x, (GLsizei)disp.y);
+        glClearColor(0.027f, 0.035f, 0.051f, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL2_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(window);

@@ -1,0 +1,48 @@
+# AXON DAW — Brand Prompts for Ideogram 4.6 / Qwen-Image / FLUX
+# Copy-paste directly into HF Spaces
+
+## LOGO MARK (Primary)
+AXON DAW logomark, three horizontal bars equal width representing audio pipeline stages: input → process → output, cyan #22d3ee on transparent, minimal geometric, vector flat style, works at 16px favicon size, professional audio software identity
+
+## LOGO MARK (Variations)
+AXON DAW logomark variation, three bars with subtle perspective depth, cyan #22d3ee gradient to indigo #818cf8, dark background #07090d, 3D but flat-renderable, professional DAW branding
+
+AXON DAW logomark mono, white on transparent, three bars, for dark mode and printing, clean vector
+
+## WORDMARK
+AXON DAW wordmark, custom typography "A X O N" tracking +200, weight 600, cyan #22d3ee on transparent, Space Grotesk / IBM Plex Sans style, professional audio software
+
+## COMBINATION MARK
+AXON DAW combination mark, logomark left, wordmark right, balanced, cyan #22d3ee, transparent background, lockup ratio 1:2.5
+
+## APP ICON (iOS/macOS)
+AXON DAW app icon, iOS 18 style, rounded square 1024x1024, three cyan bars #22d3ee on #07090d, subtle glassmorphism, top highlight, consistent with macOS Big Sur+ aesthetic, App Store ready
+
+## APP ICON (Windows)
+AXON DAW app icon, Windows 11 style, 256x256, three cyan bars #22d3ee on #07090d, acrylic material hint, 4px corner radius, taskbar optimized
+
+## APP ICON (Android)
+AXON DAW app icon, Android 14 Material You, adaptive icon, foreground: three cyan bars, background: #07090d, monochrome support, 432x432 safe zone
+
+## FAVICON SET
+AXON DAW favicon, 16x16, three cyan bars #22d3ee on #07090d, readable at 16px, crisp pixels
+
+AXON DAW touch icon, 180x180, iOS Safari, three cyan bars, rounded corners
+
+## SPLASH SCREEN
+AXON DAW splash screen, 1920x1080, centered logomark + wordmark, "Built from first principles" tagline, version number, dark theme #07090d, subtle animated shimmer on bars, 2 second display
+
+## EMPTY STATE ILLUSTRATIONS
+DAW empty state illustration, "No patterns yet", friendly piano keyboard graphic, cyan accent, dark theme #07090d, encouraging tone, "Press F6 for Channel Rack" hint
+
+DAW empty state illustration, "No clips in playlist", timeline graphic with ghost clips, indigo accent, dark theme, "Drag patterns here" hint
+
+DAW empty state illustration, "No VST plugins found", plugin rack graphic, purple accent, dark theme, "Click Rescan" hint
+
+## ABOUT DIALOG
+AXON DAW about dialog illustration, logomark large, version, "C++20 • Lock-free • VST3 • Apache 2.0", GitHub link icon, dark theme, professional
+
+## BRAND PATTERNS
+AXON DAW brand pattern, repeating three-bar motif, cyan on dark, subtle opacity, for backgrounds and loading states
+
+AXON DAW brand pattern, waveform abstraction, cyan/indigo/purple/rose accents, dark theme, generative art style

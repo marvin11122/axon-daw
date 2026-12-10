@@ -1,0 +1,73 @@
+# AXON DAW — Component Prompts for Ideogram 4.6 / Qwen-Image
+# Copy-paste directly into HF Spaces
+
+## KNOB (Canonical DAW Knob)
+Professional DAW rotary knob, 64px diameter, dark theme #0a0c11 background, track ring #1f2937, active arc cyan #22d3ee 270° sweep (-135° to +135°), knob body #0f1419 with 2px border #2a2f38, indicator dot cyan at 84% radius, value label below, four states: default/hover/active/disabled, ImGui renderable, FL Studio aesthetic
+
+DAW knob control sheet, 64px, all states: default (dim track), hover (brightened track), active (cyan arc + dot highlight), disabled (50% opacity), right-click reset hint, vertical drag interaction, tooltip with precise value
+
+## FADER (Vertical Mixer Fader)
+Vertical mixer fader, 300px tall × 40px wide, logarithmic dB taper, track #1f2937, thumb cyan #22d3ee 24×16px radius 4px with outer glow, scale marks at 0/-6/-12/-18/-24/-36/-∞ dB, touch target 44px wide, three states, double-click → 0dB unity, ImGui C++ ready
+
+Horizontal fader variant, 300×40px, same spec, for effect parameters
+
+## BUTTON (Primary/Secondary/Ghost/Destructive)
+DAW button set, 32px height, four variants: Primary (cyan bg #22d3ee, black text), Secondary (panelAlt bg #0e1117, cyan border/text), Ghost (transparent, cyan text, hover panelAlt), Destructive (rose bg #f43f5e, white text), all with 6px radius, focus ring 2px cyan, loading spinner state, ImGui
+
+Transport buttons: Play (cyan ▶), Pause (cyan ⏸), Stop (emerald ⏹), Record (rose ● pulse), Loop (indigo ⟲), all 40×40px, touch-friendly
+
+## TOGGLE (LED / Switch / Chip)
+DAW toggle set: LED mute/solo/record (circular 10px, cyan/rose/emerald glow when on), Switch (track on/off, 44×24px, cyan thumb), Chip (filter tabs, pill 28px height, cyan selected), all keyboard accessible
+
+## METER (Peak/RMS/True Peak)
+DAW meter vertical, 200×24px, peak bar cyan #22d3ee, RMS line cyan 1px, peak hold 1.5s, clip indicator rose #f43f5e at 0dB, VU/PPM/K-20 ballistics selectable, ImGui renderable
+
+Horizontal meter variant for master bus, 400×32px, stereo L/R
+
+## SLIDER (Linear/Log/Discrete)
+DAW parameter slider, horizontal 200×24px, track panelAlt, fill cyan, thumb 16×24px, linear/log/discrete modes, value tooltip on drag, keyboard arrows ±1%/±10%, Home/End min/max, ImGui
+
+## COMBO/SELECT (Searchable)
+DAW dropdown, 200×32px trigger, searchable options, grouped with headers, icons per option, keyboard nav (arrows, Enter, Esc), max height 300px, scrollbar, ImGui
+
+Patch browser dropdown: categories (Bass/Lead/Pad/FX/Drum), favorites ★, search, recent
+
+## TEXT INPUT (With Validation)
+DAW text field, 200×32px, label above, helper text below, error state (rose border/text), clear button (×), prefix/suffix icons (🔍/📁), ImGui
+
+Track name input: auto-focus, Enter commits, Esc reverts
+
+## TAB BAR (Animated)
+DAW view tabs, 40px height, variants: Arranger (Layers), Piano Roll (Piano), Drums (Disc), Synth (Sliders), Browser (Search), Mixer (Sliders), animated cyan indicator 3px, close buttons optional, overflow scroll, Cmd+1-6 shortcuts, ImGui docking
+
+## PANEL/CARD (Elevation System)
+DAW panel elevations: Card (elev-1, 8px radius), Dropdown (elev-2), Modal (elev-3), Tooltip (elev-4), all dark theme, border #1f2937, ImGui Child windows
+
+Collapsible panel: header with chevron, smooth 200ms animation, content padding 16px
+
+## STEP BUTTON (Drum Sequencer)
+DAW step button, 24×24px, four velocity states: off (dark alt), low (30% accent), medium (60%), high (100%), accent (100% + top shine), quarter-note grouping (alt bg), current playhead cyan outline 2px, right-click clear, click cycles velocity, ImGui
+
+## PIANO KEY (White/Black)
+DAW piano key, white 24×100px, black 14×60px, press state cyan highlight #22d3ee, velocity color mapping (low cyan → high white), polyphonic multi-touch visualization, ImGui custom widget
+
+## WAVEFORM DISPLAY
+DAW waveform overview, 800×120px, dark bg, cyan waveform, playhead line, selection highlight indigo, loop brackets rose, zoom region inset, ImGui custom
+
+## COLOR PICKER (Track/Channel)
+DAW color picker, 16 swatches (AXON channel colors), custom HSL picker, recent colors, accessibility contrast preview, ImGui modal
+
+## FILE DROP ZONE
+DAW drop zone, 200×150px, dashed border cyan, "Drag audio/MIDI/VST here", hover state cyan bg 10%, accepted types badge, ImGui
+
+## CONTEXT MENU (Right-Click)
+DAW context menu, 200px wide, searchable, icons, separators, submenus, keyboard nav, click outside closes, ImGui Popup
+
+## COMMAND PALETTE (Cmd/Ctrl+K)
+DAW command palette, 600×400px centered, fuzzy search, categories, shortcuts shown, recent commands, Enter executes, Esc closes, ImGui modal
+
+## TOOLTIP (Rich)
+DAW tooltip, 300px max width, label + shortcut hint + description, 200ms delay, follows cursor, ImGui
+
+## LOADING SKELETON
+DAW skeleton, shimmer animation cyan, matches component shape, 1.5s loop, ImGui

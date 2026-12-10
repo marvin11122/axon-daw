@@ -1,0 +1,61 @@
+# AXON DAW — Layout Prompts for Ideogram 4.6 / Qwen-Image
+# Copy-paste directly into HF Spaces
+
+## TRANSPORT BAR (Top, 56px fixed)
+DAW transport bar, 1920×56px, dark #0e1117, left: AXON logomark + wordmark cyan, center: transport controls group (rewind/stop/play/record/loop) cyan/rose/emerald/indigo with 8px gap, right: tempo 120.000 BPM ▼, time signature 4/4 ▼, playhead timecode 00:00:00.000 ▼ beats 001.1.000, CPU meter 12% cyan, master volume fader 0dB, FL Studio workflow, pixel-perfect, ImGui
+
+## VIEW TABS (Sub-header, 40px)
+DAW view tabs, 1920×40px, dark #0e1117, tabs: Arranger (Layers icon) • Piano Roll (Piano) • Drums (Disc) • Synth (Sliders) • Browser (Search) • Mixer (Sliders), active cyan indicator 3px bottom, icons 16px, text 12px semibold, hover text brighten, F5-F10 shortcuts shown in tooltip, ImGui docking tab bar
+
+## ARRANGER VIEW (F5) — Playlist/Timeline
+DAW arranger timeline, 1920×900px, dark #07090d, top: bar/beat ruler 120px height with bar numbers, beat divisions, tempo changes, time signature changes, below: 8 track lanes each 80px, lane header: color strip 4px (cyan/indigo/rose/purple/emerald/amber/fuchsia/slate), track name, M/S buttons, volume fader, clips: rounded 6px, color-coded, drag-drop, resize edges, split at playhead, loop brace indigo top ruler, cyan playhead line 2px across all lanes, selection marquee indigo, zoom slider bottom-right, ImGui docking
+
+DAW arranger with automation lanes, track lane expanded 160px, automation clip below clips, breakpoint envelope cyan, value tooltip, parameter dropdown (Volume/Pan/FX params), ImGui
+
+## PIANO ROLL (F7) — Note Editor
+DAW piano roll, 1920×950px, dark #07090d, left: 88-key piano 44px wide, white keys #161b22, black keys #0d1117, active note cyan highlight, middle: note grid 1/16 resolution, 16px per step, cyan note blocks with velocity gradient (dark→bright), ghost notes other patterns 30% opacity, scale highlight indigo 10% bg, right: velocity lane 80px height, vertical bars cyan, tools top: Pencil/Select/Eraser/Zoom/Quantize/Scale, quantization dropdown (1/4 1/8 1/16 1/32 Triplet), snap toggle, ImGui
+
+DAW piano roll with chord detection, selected notes show chord symbol top, chord pad trigger, ImGui
+
+## DRUM SEQUENCER (F6) — Step Grid
+DAW drum sequencer, 1920×900px, dark #07090d, left: channel rack 8 voices, each: color dot, name, M/S, gain, pan, output, right: 16/32/64 step grid, 24px cells, velocity tiers click-cycle (off/low/med/high/accent), quarter-note grouping alt bg, current step cyan outline, probability per step right-click % slider, pattern chain A/B/C/D tabs, pattern length 1-64, swing knob, humanize button, ImGui
+
+DAW drum sequencer with per-voice MIDI learn, right-click voice → Learn MIDI, ImGui
+
+## SYNTH LAB (F8) — Parameter Matrix
+DAW synth lab, 1920×950px, dark #07090d, top: 8 macro knobs 64px each, labeled (Macro 1-8), cyan arcs, below: parameter grid 4 columns × N rows, each: label, slider, value, unit, modulation slot (drag source → dest), right: modulation matrix, sources (LFO1-4/ENV1-4/Velocity/Aftertouch/ModWheel/Expression/Random) × destinations (all params) × amount (-100% to +100%), left: patch browser tree (Category/Subcategory/Patch), favorites, search, randomize/mutate/morph buttons, bottom: oscilloscope + spectrum real-time, ImGui
+
+## BROWSER (Left Panel, 280px collapsible)
+DAW browser, 280px wide, dark #0a0c11, tabs: Tracks / Devices / Presets / Samples / VSTs, search filter top, tree view with disclosure triangles, drag-drop to workspace, preview button (speaker icon), tags, favorites, recently used, ImGui docking
+
+## INSPECTOR (Right Panel, 320px collapsible)
+DAW inspector, 320px wide, dark #0a0c11, context-sensitive: Track settings (name, color, type, mode, base pitch, gain, pan, mute, solo) / Device chain (6 FX slots, each: on/off, type dropdown, 4 params) / VST params (searchable list, 200+ params, automation enable), ImGui docking
+
+## BOTTOM PANEL (Resizable, 200px default)
+DAW bottom panel, tabs: Mixer / Piano Roll Detail / Device Chain / Console / Log, resizable handle top 4px, ImGui docking
+
+Mixer tab: 8 channel strips 96px each, vertical fader, peak/RMS meters, M/S, pan, FX sends, master strip right
+
+## SPLASH SCREEN (2s, skip on key)
+DAW splash, 600×400px centered, logomark large, wordmark, "v1.0.0 • Apache 2.0", "Built from first principles", subtle cyan shimmer animation on bars, ImGui modal no titlebar
+
+## ABOUT DIALOG
+DAW about, 500×400px, logomark, wordmark, version, "C++20 • FL Studio workflow • Lock-free audio • VST3 native • NEURON-X synth • 83× realtime", links: GitHub / Issues / License / OK, ImGui modal
+
+## PREFERENCES DIALOG
+DAW preferences, 800×600px, tabs: Audio / MIDI / UI / Shortcuts / VST / Advanced, each: grouped controls, apply/ok/cancel, ImGui modal
+
+## COMMAND PALETTE (Cmd/Ctrl+K)
+DAW command palette, 600×400px centered, fuzzy search input top, results grouped: Actions / Navigation / View / Edit / Transport / Tools, shortcuts shown right, recent top, Enter execute, Esc close, ImGui modal
+
+## FILE DIALOGS (Save/Load Project, Export WAV, Import Audio/MIDI)
+DAW file dialog, 800×500px, sidebar: Recent / Projects / Samples / Desktop, file list with preview (audio waveform, MIDI notes), filter by type, ImGui modal
+
+## VST EDITOR WINDOW (X11 Embed)
+DAW VST editor, 800×600px SDL window, X11 embed, plugin UI native, resize handle, close button top-right, ImGui not used (native)
+
+## ERROR/INFO TOASTS
+DAW toast, bottom-right, 300px max, slide-in 200ms, auto-dismiss 4s, types: info (cyan), success (emerald), warning (amber), error (rose), action button optional, ImGui
+
+## ONBOARDING TOUR
+DAW onboarding, step-by-step highlights: 1. Transport → 2. View tabs → 3. Channel rack → 4. Piano roll → 5. Mixer → 6. Export, each: spotlight overlay, tooltip with action, Next/Skip, ImGui

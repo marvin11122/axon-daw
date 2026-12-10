@@ -1,0 +1,32 @@
+# AXON DAW — Audit Prompts for Molmo / Phi-3.5-Vision / SmolVLM
+# Upload a UI screenshot to the space, then paste the prompt.
+
+## WCAG 2.1 AA CONTRAST AUDIT (Molmo)
+Perform a WCAG 2.1 AA accessibility audit on this DAW interface screenshot. For every text element and interactive control report: foreground color, background color, computed contrast ratio, PASS/FAIL against 4.5:1 (normal text), 3:1 (large text ≥18px, UI components). List every failure with pixel coordinates and a concrete color fix using only this palette: #07090d #0a0c11 #0e1117 #121620 #1f2937 #374151 #fafafa #9ca3af #6b7280 #22d3ee #818cf8 #c084fc #f43f5e #34d399 #f59e0b #ec4899.
+
+## TEXT EXTRACTION + CONTRAST TABLE (Phi-3.5-Vision)
+Extract all visible text from this DAW screenshot into a table: text content, estimated font size in px, foreground hex, background hex, contrast ratio. Flag rows below 4.5:1. Also flag any clipped, truncated, or overlapping text and give the bounding box.
+
+## COLOR-BLIND SAFETY (Molmo)
+Simulate deuteranopia, protanopia, and tritanopia on this DAW screenshot description. For each simulation: can the user still distinguish (1) play vs record state, (2) the four track accent colors cyan/indigo/rose/purple, (3) active vs inactive step buttons, (4) meter peak vs clip? Where hue alone carries meaning, propose a redundant shape, icon, or pattern cue.
+
+## TOUCH TARGET & SPACING AUDIT (Phi-3.5-Vision)
+Measure the interactive targets in this screenshot assuming 1920×1080 at 100% UI scale. List any button, tab, knob, fader thumb, step cell, or close icon smaller than 24×24px (desktop minimum) and any adjacent targets closer than 4px. Return a numbered fix list ordered by severity.
+
+## FOCUS & KEYBOARD FLOW REVIEW (Molmo)
+Given this DAW screenshot, infer the logical Tab order through all interactive elements. Identify: elements likely unreachable by keyboard, missing visible focus indicators, modals without focus trapping, and any keyboard trap. Propose a corrected focus order and the shortcut map that would make the full create-pattern → arrange → export workflow keyboard-only.
+
+## WORKFLOW COGNITIVE LOAD (SmolVLM)
+Analyze this DAW interface for the task: create a 16-step drum pattern, add a synth melody in the piano roll, place both in the playlist, export WAV. Estimate clicks and panel switches per step, note where the UI gives no guidance, and rate cognitive load 1–10 with justification. Suggest the three highest-leverage simplifications.
+
+## ICON LEGIBILITY (Molmo)
+For each icon visible in this screenshot: name what you believe it represents. Report recognition confidence high/medium/low. Flag any icon whose meaning is ambiguous at 16px and propose a clearer Lucide-style replacement.
+
+## REDUCED MOTION / STATE CLARITY (SmolVLM)
+From this screenshot and its described animations (transport pulse, record glow, tab indicator slide, knob grab highlight), identify every state change that would become invisible if all animation were disabled. Propose a static visual replacement for each (color, shape, text badge).
+
+## PIXEL-PERFECT SPEC CHECK (Phi-3.5-Vision)
+Compare this screenshot against the spec: transport 56px, view tabs 40px, browser 280px, inspector 320px, 8px spacing grid (4/8/12/16/24/32/48), radius scale (4/6/8/12/16/24). Report every measurable deviation with estimated pixel values and the spec-compliant correction.
+
+## CODE GENERATION FROM MOCKUP (Molmo)
+Analyze this DAW mockup and generate C++/Dear ImGui code implementing the layout. Constraints: header-only helpers, no heap allocation inside per-frame widget code, colors must come from an axon::gemini::Colors struct (bg, panel, panelAlt, panelDeep, border, borderDim, text, textDim, textMuted, cyan, indigo, purple, rose, emerald, amber, fuchsia), 8px spacing grid, rounding from a radius scale. Output compilable functions only, with brief comments.
