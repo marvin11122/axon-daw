@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: "If you use AXON in your research or production, please cite it as below."
+authors:
+  - family-names: "AXON Contributors"
+    name: "AXON Project Contributors"
+title: "AXON — Minimal FL Studio Clone in C++20 with VST3 Hosting"
+version: 0.2.0
+date-released: 2026-12-10
+url: "https://github.com/axon-daw/axon-daw"
+repository-code: "https://github.com/axon-daw/axon-daw"
+abstract: |
+  AXON is a minimal but real FL Studio–style digital audio workstation written
+  in C++20 from scratch — no JUCE, no Qt, no RtAudio/PortAudio. It features a
+  lock-free audio engine, a direct ALSA backend, a raw VST3 host (dlopen →
+  Steinberg interfaces), and an FL Studio–inspired SDL2/OpenGL + Dear ImGui
+  interface.
+keywords:
+  - digital-audio-workstation
+  - vst3
+  - audio-engine
+  - c-plus-plus
+  - fl-studio
+  - music-production
+  - alsa
+  - realtime-audio
+license: Apache-2.0

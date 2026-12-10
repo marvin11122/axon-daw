@@ -1,0 +1,44 @@
+# AXON — Minimal FL Studio Clone in C++20 with VST3 Hosting
+# Google-style .gitignore
+
+# Build outputs
+build/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.ninja
+CMakeCache.txt
+CMakeFiles/
+Makefile
+install_manifest.txt
+
+# Binaries
+axon
+axon_tests
+axon_vst3_test
+axon_integration_test
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project artifacts (regenerated)
+*.axon
+*.wav
+*.log
+
+# Third-party vendored (keep headers, ignore compiled)
+third_party/imgui/*.o
+third_party/vst3sdk/**/*.o
+imgui.ini

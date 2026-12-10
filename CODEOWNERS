@@ -1,0 +1,21 @@
+# Codeowners
+
+# This file determines who is automatically assigned as a reviewer for pull requests.
+
+# Default owners for everything
+*       @axon-daw/maintainers
+
+# Core engine
+/src/core/        @axon-daw/maintainers @axon-daw/audio
+
+# UI
+/src/ui/          @axon-daw/maintainers @axon-daw/ui
+
+# VST3 host
+/src/core/vst3_*  @axon-daw/maintainers @axon-daw/vst
+
+# Tests
+/tests/           @axon-daw/maintainers @axon-daw/qa
+
+# Documentation
+*.md              @axon-daw/maintainers @axon-daw/docs
