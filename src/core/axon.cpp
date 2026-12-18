@@ -523,9 +523,9 @@ void Engine::prepare(double sampleRate, int maxBlock) {
     maxBlock_ = std::min(maxBlock > 0 ? maxBlock : 512, kMaxBlockSize);
     held_.reserve(256);
     for (int i = 0; i < kMaxChannels; ++i) {
-        auto inst = std::atomic_load(&instruments_[(size_t) i]);
+        auto inst = instruments_[(size_t) i].load();
         if (inst) inst->prepare(sampleRate_, maxBlock_);
-        auto fx = std::atomic_load(&fx_[(size_t) i]);
+        auto fx = fx_[(size_t) i].load();
         if (fx) fx->prepare(sampleRate_, maxBlock_);
     }
     prepared_ = true;
@@ -556,7 +556,7 @@ void Engine::stop() {
     playing_.store(false);
     playheadBeats_.store(0.0);
     for (int i = 0; i < kMaxChannels; ++i) {
-        auto inst = std::atomic_load(&instruments_[(size_t) i]);
+        auto inst = instruments_[(size_t) i].load();
         if (inst) inst->allNotesOff();
     }
     held_.clear();
@@ -584,11 +584,11 @@ void Engine::setChannelCount(int n) {
 void Engine::setChannelInstrument(int ch, std::shared_ptr<Instrument> inst) {
     if (ch < 0 || ch >= kMaxChannels) return;
     if (inst) inst->prepare(sampleRate_, maxBlock_);
-    std::atomic_store(&instruments_[(size_t) ch], std::move(inst));
-    if (!std::atomic_load(&fx_[(size_t) ch])) {
+    instruments_[(size_t) ch].store(std::move(inst));
+    if (!fx_[(size_t) ch].load()) {
         auto chain = std::make_shared<FxChain>();
         chain->prepare(sampleRate_, maxBlock_);
-        std::atomic_store(&fx_[(size_t) ch], chain);
+        fx_[(size_t) ch].store(chain);
     }
 }
 
@@ -618,17 +618,17 @@ bool Engine::loadSampler(int ch, const std::string& wavPath, std::string& err) {
 
 Instrument* Engine::instrument(int ch) const {
     if (ch < 0 || ch >= kMaxChannels) return nullptr;
-    auto p = std::atomic_load(&instruments_[(size_t) ch]);
+    auto p = instruments_[(size_t) ch].load();
     return p.get();
 }
 
 void Engine::setFx(int ch, int slot, FxKind kind, const FxParams& p) {
     if (ch < 0 || ch >= kMaxChannels) return;
-    auto chain = std::atomic_load(&fx_[(size_t) ch]);
+    auto chain = fx_[(size_t) ch].load();
     if (!chain) {
         chain = std::make_shared<FxChain>();
         chain->prepare(sampleRate_, maxBlock_);
-        std::atomic_store(&fx_[(size_t) ch], chain);
+        fx_[(size_t) ch].store(chain);
     }
     chain->setSlot(slot, kind, p);
     channels_[(size_t) ch].fx[(size_t) slot] = p;
@@ -636,7 +636,7 @@ void Engine::setFx(int ch, int slot, FxKind kind, const FxParams& p) {
 
 FxChain* Engine::fxChain(int ch) const {
     if (ch < 0 || ch >= kMaxChannels) return nullptr;
-    auto p = std::atomic_load(&fx_[(size_t) ch]);
+    auto p = fx_[(size_t) ch].load();
     return p.get();
 }
 
@@ -671,7 +671,7 @@ std::vector<Engine::CapturedMidi> Engine::takeMidiCapture() {
 }
 
 void Engine::triggerChannel(int ch, const Snapshot& /*s*/, const PatternData& pat, int step, int sampleOffset) {
-    auto inst = std::atomic_load(&instruments_[(size_t) ch]);
+    auto inst = instruments_[(size_t) ch].load();
     if (!inst) return;
     const auto& st = pat.grid[(size_t) ch][(size_t) step];
     if (!st.on) return;
@@ -681,7 +681,7 @@ void Engine::triggerChannel(int ch, const Snapshot& /*s*/, const PatternData& pa
 }
 
 void Engine::releaseChannel(int ch, int pitch) {
-    auto inst = std::atomic_load(&instruments_[(size_t) ch]);
+    auto inst = instruments_[(size_t) ch].load();
     if (inst) inst->noteOff(pitch);
 }
 
@@ -706,7 +706,7 @@ void Engine::process(float* outL, float* outR, int numSamples) {
             while (r != w) {
                 const LiveNote& ln = liveNotes_[r];
                 if (ln.ch >= 0 && ln.ch < kMaxChannels) {
-                    auto inst = std::atomic_load(&instruments_[(size_t) ln.ch]);
+                    auto inst = instruments_[(size_t) ln.ch].load();
                     if (inst) {
                         if (ln.on) {
                             inst->noteOn(ln.pitch, ln.vel);
@@ -751,7 +751,7 @@ void Engine::process(float* outL, float* outR, int numSamples) {
                     triggerChannel(ch, song, pat, patStep, 0);
                     // piano-roll notes starting at this step
                     if (channels_[(size_t) ch].mode == ChannelMode::Notes) {
-                        auto inst = std::atomic_load(&instruments_[(size_t) ch]);
+                        auto inst = instruments_[(size_t) ch].load();
                         for (const auto& nt : pat.notes[(size_t) ch]) {
                             if (nt.start == (uint16_t) patStep) {
                                 if (inst) inst->noteOn(nt.pitch, nt.vel / 127.0f);
@@ -797,12 +797,12 @@ void Engine::process(float* outL, float* outR, int numSamples) {
             const auto& cs = channels_[(size_t) ch];
             const bool audible = !cs.mute && (!anySolo || cs.solo);
             if (!audible) continue;
-            auto inst = std::atomic_load(&instruments_[(size_t) ch]);
+            auto inst = instruments_[(size_t) ch].load();
             if (!inst) continue;
             simd::clearBuf(tmpL_.data(), n);
             simd::clearBuf(tmpR_.data(), n);
             inst->render(tmpL_.data(), tmpR_.data(), n);
-            if (auto fx = std::atomic_load(&fx_[(size_t) ch])) {
+            if (auto fx = fx_[(size_t) ch].load()) {
                 fx->process(tmpL_.data(), tmpR_.data(), n);
             }
             const float gain = clampf(cs.gain, 0.0f, 2.0f);

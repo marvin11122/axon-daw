@@ -330,8 +330,8 @@ private:
 
     std::atomic<int> channelCount_ { 8 };
     std::array<ChannelState, kMaxChannels> channels_ {};
-    std::array<std::shared_ptr<Instrument>, kMaxChannels> instruments_ {};
-    std::array<std::shared_ptr<FxChain>, kMaxChannels> fx_ {};
+    std::array<std::atomic<std::shared_ptr<Instrument>>, kMaxChannels> instruments_ {};
+    std::array<std::atomic<std::shared_ptr<FxChain>>, kMaxChannels> fx_ {};
     std::array<Meter, kMaxChannels> channelMeters_ {};
     Meter masterMeter_ {};
 
