@@ -162,6 +162,7 @@ void WindowManager::sendXEmbedMessage(Entry& entry, Window target, long opcode,
 
 bool WindowManager::completeXEmbedHandshake(Entry& entry) {
     if (!entry.display || !entry.pluginWindow) return false;
+    if (entry.xembedHandshakeComplete) return true;
 
     unsigned long version = 0;
     unsigned long flags = 0;
@@ -181,6 +182,7 @@ bool WindowManager::completeXEmbedHandshake(Entry& entry) {
     sendXEmbedMessage(entry, entry.pluginWindow, kXEmbedFocusIn, 0,
                       static_cast<long>(entry.xembedSocket), static_cast<long>(version));
     XSync(entry.display, False);
+    entry.xembedHandshakeComplete = true;
     (void)flags;
     return true;
 }
@@ -196,6 +198,7 @@ void WindowManager::pumpNativeEvents() {
 
             if (event.type == CreateNotify && event.xcreatewindow.parent == entry.xembedSocket) {
                 entry.pluginWindow = event.xcreatewindow.window;
+                entry.xembedHandshakeComplete = false;
                 XSelectInput(entry.display, entry.pluginWindow,
                              StructureNotifyMask | PropertyChangeMask);
                 completeXEmbedHandshake(entry);
@@ -217,6 +220,7 @@ void WindowManager::pumpNativeEvents() {
             } else if (event.type == DestroyNotify &&
                        event.xdestroywindow.window == entry.pluginWindow) {
                 entry.pluginWindow = 0;
+                entry.xembedHandshakeComplete = false;
             }
         }
     }
