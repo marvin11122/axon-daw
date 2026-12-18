@@ -45,6 +45,7 @@ private:
         Atom xembedAtom = None;
         int width = 0;
         int height = 0;
+        bool xembedHandshakeComplete = false;
     };
 
     static bool completeXEmbedHandshake(Entry& entry);
