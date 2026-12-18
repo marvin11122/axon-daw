@@ -79,7 +79,7 @@ if(AXON_BUILD_UI)
     target_link_libraries(axon_vst3 PUBLIC ${CMAKE_DL_LIBS} Threads::Threads)
     target_compile_options(axon_vst3 PRIVATE -Wno-unused-parameter -Wno-multichar)
 
-    add_executable(axon src/ui/main.cpp)
+    add_executable(axon src/ui/main.cpp src/ui/window_manager.cpp)
     target_compile_definitions(axon PRIVATE INIT_CLASS_IID=1)
     target_link_libraries(axon PRIVATE axon_core axon_vst3 axon_imgui Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(axon PRIVATE ${AXON_WARNINGS} $<$<CONFIG:Release>:${AXON_RELEASE_FLAGS}>)
