@@ -762,7 +762,7 @@ void Engine::process(float* outL, float* outR, int numSamples) {
                     // step triggers
                     triggerChannel(ch, song, pat, patStep, 0);
                     // piano-roll notes starting at this step
-                    if (channels_[(size_t) ch].mode == ChannelMode::Notes) {
+                    if (channels_[(size_t) ch].mode.load(std::memory_order_relaxed) == ChannelMode::Notes) {
                         auto inst = instruments_[(size_t) ch].load();
                         for (const auto& nt : pat.notes[(size_t) ch]) {
                             if (nt.start == (uint16_t) patStep) {

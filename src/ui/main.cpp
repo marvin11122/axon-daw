@@ -339,7 +339,7 @@ struct App {
         for (int ch = 0; ch < engine.channelCount(); ++ch) {
             const auto& cs = engine.channel(ch);
             f << "ch " << ch << " name=" << b64encode(cs.name)
-              << " kind=" << (int) cs.kind << " mode=" << (int) cs.mode
+              << " kind=" << (int) cs.kind << " mode=" << (int) cs.mode.load(std::memory_order_relaxed)
               << " base=" << cs.basePitch << " gain=" << cs.gain << " pan=" << cs.pan
               << " mute=" << (cs.mute ? 1 : 0) << " solo=" << (cs.solo ? 1 : 0)
               << " path=" << b64encode(cs.vstPath) << "\n";
@@ -1693,7 +1693,7 @@ static void drawInspector(App& app) {
         }
 
         // Mode
-        int mode = (int)cs.mode;
+        int mode = (int)cs.mode.load(std::memory_order_relaxed);
         ImGui::SetNextItemWidth(-1);
         if (ImGui::Combo("Mode", &mode, "Steps\0Notes\0")) cs.mode = (ChannelMode)mode;
 

@@ -226,13 +226,39 @@ private:
 struct ChannelState {
     std::string name {"Channel"};
     InstKind kind = InstKind::Synth;
-    ChannelMode mode = ChannelMode::Steps;
-    int basePitch = 36;                 // steps trigger basePitch + offset
-    float gain = 0.8f, pan = 0.0f;
-    bool mute = false, solo = false;
-    bool isDrumKit = false;
-    std::string vstPath;                // for InstKind::Vst
-    std::array<FxParams, kMaxFxSlots> fx {};
+    std::atomic<ChannelMode> mode { ChannelMode::Steps };   // audio-read (step trigger)
+    std::atomic<int> basePitch { 36 };                      // audio-read (note pitch)
+    std::atomic<float> gain { 0.8f };                       // audio-read (mix gain)
+    std::atomic<float> pan { 0.0f };                        // audio-read (pan)
+    std::atomic<bool> mute { false };                       // audio-read
+    std::atomic<bool> solo { false };                       // audio-read (solo override)
+    bool isDrumKit = false;                                 // bookkeeping only
+    std::string vstPath;                                    // bookkeeping only
+    std::array<FxParams, kMaxFxSlots> fx {};                // bookkeeping only
+
+    // Custom copy ops: std::atomic members are non-copyable. UI thread copies
+    // whole ChannelState objects wholesale (engine.channel(i) = cs2[i]); the
+    // audio thread only reads the atomic scalars, so store()/load() gives a
+    // race-free, well-defined handoff per field.
+    ChannelState() = default;
+    ChannelState(const ChannelState& o) {
+        *this = o;
+    }
+    ChannelState& operator=(const ChannelState& o) {
+        if (this == &o) return *this;
+        name = o.name;
+        kind = o.kind;
+        mode.store(o.mode.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        basePitch.store(o.basePitch.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        gain.store(o.gain.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        pan.store(o.pan.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        mute.store(o.mute.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        solo.store(o.solo.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        isDrumKit = o.isDrumKit;
+        vstPath = o.vstPath;
+        fx = o.fx;
+        return *this;
+    }
 };
 
 // ---------------------------------------------------------------- playback ---
