@@ -179,6 +179,76 @@ inline void masterTanh(float* l, float* r, int n, float gain) {
     }
 }
 
+// ---------------------------------------------------------------- dithering ---
+
+// Triangular dithering noise shaping for 16-bit export (SSE2).
+inline void dither16(float* l, float* r, int n) {
+    const __m128  ditherL = _mm_set1_ps((float) (rand() & 0xFFFF) / 65535.0f);
+    const __m128  ditherR = _mm_set1_ps((float) (rand() & 0xFFFF) / 65535.0f);
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        __m128 dL = _mm_add_ps(load4(l + i), ditherL);
+        __m128 dR = _mm_add_ps(load4(r + i), ditherR);
+        __m128 qL = _mm_set1_ps(0.5f);
+        __m128 qR = _mm_set1_ps(0.5f);
+        dL = _mm_add_ps(dL, qL);  // round-to-nearest
+        dR = _mm_add_ps(dR, qR);
+        __m128 iL = _mm_cmpgt_ps(_mm_setzero_ps(), dL);  // positive = 1, negative = 0
+        __m128 iR = _mm_cmpgt_ps(_mm_setzero_ps(), dR);
+        __m128 one = _mm_set1_ps(1.0f);
+        dL = _mm_sub_ps(one, _mm_or_ps(_mm_andnot_ps(iL, one), _mm_and_ps(iL, _mm_setzero_ps())));
+        dR = _mm_sub_ps(one, _mm_or_ps(_mm_andnot_ps(iR, one), _mm_and_ps(iR, _mm_setzero_ps())));
+        store4(l + i, dL);
+        store4(r + i, dR);
+    }
+    for (; i < n; ++i) {
+        l[i] += (float) (rand() & 0xFFFF) / 65535.0f;
+        r[i] += (float) (rand() & 0xFFFF) / 65535.0f;
+        if (l[i] > 1.0f) l[i] = 1.0f;
+        if (l[i] < -1.0f) l[i] = -1.0f;
+        if (r[i] > 1.0f) r[i] = 1.0f;
+        if (r[i] < -1.0f) r[i] = -1.0f;
+    }
+}
+
+// ---------------------------------------------------------------- utility ---
+
+// Clamp four floats at once (SSE2).
+inline __m128 clamp4(__m128 v, __m128 lo, __m128 hi) {
+    __m128 vlo = _mm_min_ps(v, hi);
+    return _mm_max_ps(vlo, lo);
+}
+
+// Watt distortion (polynomial: x + 0.5*x^3 + 0.045*x^5) - SSE2 version.
+inline __m128 wattDistort4(__m128 x) {
+    const __m128 k0_5 = set4(0.5f);
+    const __m128 k0_045 = set4(0.045f);
+    __m128 x2 = mul4(x, x);        // x^2
+    __m128 x3 = mul4(x2, x);       // x^3
+    // polynomial: x + 0.5*x^3 + 0.045*x^5
+    // x^5 = x^2 * x^2 * x = x2 * x2 * x
+    __m128 x5 = mul4(x2, mul4(x2, x));
+    return add4(mul4(x, set4(1.0f)),              // x
+                add4(mul4(x3, k0_5),            // 0.5*x^3
+                     mul4(x5, k0_045)));       // 0.045*x^5
+}
+
+// Soft-clip distorter using tanh approximation (SSE2).
+inline __m128 softClip4(__m128 x) {
+    // Approximation: tanh(x) ≈ x*(27+x*x)/(27+9*x*x)
+    const __m128 k27 = set4(27.0f);
+    const __m128 k9 = set4(9.0f);
+    __m128 x2 = mul4(x, x);      // x^2
+    // x*(27+x*x) = 27*x + x*x*x
+    __m128 num = add4(mul4(x, k27), mul4(x2, x));  // 27*x + x^3
+    // (27+9*x*x) = 27 + 9*x^2
+    __m128 den = add4(k27, mul4(k9, x2));           // 27 + 9*x^2
+    // rcp via Newton-Raphson (one iteration)
+    __m128 rcp = _mm_rcp_ps(den);
+    rcp = mul4(rcp, sub4(set4(2.0f), mul4(den, rcp)));
+    return mul4(num, rcp);
+}
+
 // Peak of stereo buffer (max abs across both channels), SSE.
 inline float peakStereo(const float* l, const float* r, int n) {
     __m128 maxV = set4(0.0f);

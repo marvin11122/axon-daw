@@ -23,11 +23,13 @@
 namespace neuronx {
 
 // Waveform order used everywhere (UI panels list them in this order):
-//   0 = sine, 1 = triangle, 2 = sawtooth, 3 = square
+//   0 = sine, 1 = triangle, 2 = sawtooth, 3 = square, 4 = sine FM, 5 = hard-sync
 inline constexpr int kWaveSine = 0;
 inline constexpr int kWaveTriangle = 1;
 inline constexpr int kWaveSaw = 2;
 inline constexpr int kWaveSquare = 3;
+inline constexpr int kWaveSineFM = 4;     // FM saw/square carrier + modulator
+inline constexpr int kWaveHardSync = 5;   // hard-sync saw carrier
 
 // Filter types: 0 = lowpass, 1 = highpass, 2 = bandpass (Web Audio BiquadFilterType)
 inline constexpr int kFilterLowpass = 0;
@@ -80,6 +82,12 @@ struct SynthParams {
     float distDrive = 15.0f;      // 0..100 ("k" in the curve)
     float distMix = 0.1f;         // 0..1
 
+    // FM / Hard Sync
+    float osc1FMDepth = 0.0f;     // FM depth in cents for osc1
+    float osc2FMDepth = 0.0f;     // FM depth in cents for osc2
+    bool  osc1HardSync = false;   // hard-sync sync osc1 to osc2
+    bool  osc2HardSync = false;   // hard-sync sync osc2 to osc1
+
     // Delay
     bool  delayOn = true;
     float delayTime = 0.35f;      // s, 0.05..1.5
@@ -126,12 +134,30 @@ inline float polyBlep(float t, float dt) {
 }
 
 // One oscillator sample for a given phase in [0,1).
-inline float oscSample(int waveform, float phase, float dt) {
+// Hard sync: carrier phase resets to modulator phase when phase wraps.
+// FM: phase modulates the carrier frequency via instantaneous frequency.
+// FM: freqMod = modulator phase (0..1); fmIndex = modulation index (0..1).
+// Returns the carrier sample via phase modulation (equivalent to FM for a sine).
+inline float oscSampleFM(float phase, float modPhase, float fmIndex) {
+    const float dev = fmIndex * std::sin(6.283185307179586f * modPhase);
+    return std::sin(6.283185307179586f * phase + dev);
+}
+
+// Hard sync: snap carrier phase to the modulator phase whenever the carrier
+// crosses the modulator period (ratio). modPhase in [0,1), ratio in (0,1].
+inline float oscSampleHardSync(float carrierPhase, float modPhase, float ratio) {
+    const float modPeriod = std::min(1.0f, std::max(0.05f, ratio));
+    float c = carrierPhase;
+    if (c >= modPeriod) c = c - std::floor(c / modPeriod) * modPeriod;
+    if (carrierPhase >= modPeriod) c = modPhase;
+    return std::sin(6.283185307179586f * c);
+}
+
+inline float oscSample(int waveform, float phase, float dt, float freqMod = 0.0f, float fmIndex = 0.0f) {
     switch (waveform) {
         case kWaveSine:
             return std::sin(2.0f * static_cast<float>(kPi) * phase);
         case kWaveTriangle: {
-            // Piecewise linear triangle in [-1, 1]
             return phase < 0.5f ? (4.0f * phase - 1.0f) : (3.0f - 4.0f * phase);
         }
         case kWaveSquare: {
@@ -147,6 +173,12 @@ inline float oscSample(int waveform, float phase, float dt) {
             float s = 2.0f * phase - 1.0f;
             if (dt > 0.0f) s -= polyBlep(phase, dt);
             return s;
+        }
+        case kWaveSineFM: {
+            return oscSampleFM(phase, freqMod, fmIndex);
+        }
+        case kWaveHardSync: {
+            return oscSampleHardSync(phase, freqMod, 0.5f);
         }
     }
 }
@@ -500,6 +532,7 @@ private:
         uint64_t ageSamples = 0;
 
         float phase1 = 0.0f, phase2 = 0.0f, lfoPhase = 0.0f;
+        float modPhase1 = 0.0f, modPhase2 = 0.0f;   // FM/sync modulator phases (0..1)
         uint32_t noiseState = 0x1234567u;
 
         // Biquad (Direct Form I) state, mono per voice like the web engine
@@ -592,15 +625,32 @@ private:
         }
         if (p.osc1On && p.osc1Level > 0.0f) {
             const float dt = v.freq1 / sr;
-            sum += oscSample(p.osc1Wave, v.phase1, dt) * p.osc1Level;
+            // FM/sync: modPhase advances at carrier rate; index from FM depth param.
+            const float fmIndex1 = (p.osc1Wave == kWaveSineFM || p.osc1Wave == kWaveHardSync)
+                ? (p.osc1FMDepth < 0.0f ? 0.0f : (p.osc1FMDepth > 100.0f ? 1.0f : p.osc1FMDepth / 100.0f)) : 0.0f;
+            const float mod1 = (p.osc1Wave == kWaveSineFM || p.osc1Wave == kWaveHardSync)
+                ? v.modPhase1 : 0.0f;
+            sum += oscSample(p.osc1Wave, v.phase1, dt, mod1, fmIndex1) * p.osc1Level;
             v.phase1 += dt;
             if (v.phase1 >= 1.0f) v.phase1 -= 1.0f;
+            if (p.osc1Wave == kWaveSineFM || p.osc1Wave == kWaveHardSync) {
+                v.modPhase1 += dt;
+                if (v.modPhase1 >= 1.0f) v.modPhase1 -= 1.0f;
+            }
         }
         if (p.osc2On && p.osc2Level > 0.0f) {
             const float dt = v.freq2 / sr;
-            sum += oscSample(p.osc2Wave, v.phase2, dt) * p.osc2Level;
+            const float fmIndex2 = (p.osc2Wave == kWaveSineFM || p.osc2Wave == kWaveHardSync)
+                ? (p.osc2FMDepth < 0.0f ? 0.0f : (p.osc2FMDepth > 100.0f ? 1.0f : p.osc2FMDepth / 100.0f)) : 0.0f;
+            const float mod2 = (p.osc2Wave == kWaveSineFM || p.osc2Wave == kWaveHardSync)
+                ? v.modPhase2 : 0.0f;
+            sum += oscSample(p.osc2Wave, v.phase2, dt, mod2, fmIndex2) * p.osc2Level;
             v.phase2 += dt;
             if (v.phase2 >= 1.0f) v.phase2 -= 1.0f;
+            if (p.osc2Wave == kWaveSineFM || p.osc2Wave == kWaveHardSync) {
+                v.modPhase2 += dt;
+                if (v.modPhase2 >= 1.0f) v.modPhase2 -= 1.0f;
+            }
         }
         if (p.noiseLevel > 0.0f) {
             sum += nextNoise(v) * p.noiseLevel * 0.15f; // web scales noise by 0.15

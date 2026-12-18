@@ -246,6 +246,8 @@ void FxChain::reset() {
         s.rev.clear();
         s.compEnv = 0.0f;
         s.chorusPhase = 0.0f;
+        s.phasel = 0.0f; s.phaserR = 0.0f;
+        s.phDelL = 0.0f; s.phDelR = 0.0f;
     }
 }
 
@@ -262,6 +264,8 @@ void FxChain::setSlot(int slot, FxKind kind, const FxParams& p) {
         s.dlR.clear();
         s.rev.clear();
         s.compEnv = 0.0f;
+        s.phasel = 0.0f; s.phaserR = 0.0f;
+        s.phDelL = 0.0f; s.phDelR = 0.0f;
     }
 }
 
@@ -284,14 +288,16 @@ void FxChain::process(float* l, float* r, int n) {
                     s.lastQ = q;
                 }
                 const int mode = (int) (clampf(s.p.c, 0.0f, 1.0f) * 2.0f + 0.5f);
+                const float mix = clampf(s.p.mix, 0.0f, 1.0f);
+                std::vector<float> dryL(l, l + n), dryR(r, r + n);
                 for (int i = 0; i < n; ++i) {
                     float lp, bp, hp;
-                    s.svfL.tick(l[i], lp, bp, hp);
+                    s.svfL.tick(dryL[i], lp, bp, hp);
                     float yl = mode == 0 ? lp : (mode == 1 ? hp : bp);
-                    s.svfR.tick(r[i], lp, bp, hp);
+                    s.svfR.tick(dryR[i], lp, bp, hp);
                     float yr = mode == 0 ? lp : (mode == 1 ? hp : bp);
-                    l[i] = yl;
-                    r[i] = yr;
+                    l[i] = dryL[i] * (1.0f - mix) + yl * mix;
+                    r[i] = dryR[i] * (1.0f - mix) + yr * mix;
                 }
                 break;
             }
@@ -393,6 +399,88 @@ void FxChain::process(float* l, float* r, int n) {
                     }
                     l[i] *= g;
                     r[i] *= g;
+                }
+                break;
+            }
+            case FxKind::Bitcrush: {
+                const int bits = (int) clampf(s.p.a * 16.0f, 1.0f, 16.0f);
+                const float hold = clampf(s.p.b, 0.0f, 1.0f);     // 0 = no decimation, 1 = max hold
+                const float mix = clampf(s.p.mix, 0.0f, 1.0f);     // wet amount
+                const float crushFactor = std::pow(2.0f, 16.0f / std::max(1.0f, (float) bits));
+                const int holdN = (int) std::lround(std::pow(2.0f, hold * 8.0f)); // 1..256-sample hold
+                std::vector<float> dryL(l, l + n), dryR(r, r + n);
+                int holdCount = 0;
+                float lastL = 0.0f, lastR = 0.0f;
+                for (int i = 0; i < n; ++i) {
+                    if (holdCount >= holdN) { holdCount = 0; lastL = dryL[i]; lastR = dryR[i]; }
+                    const float xl = std::round(lastL * crushFactor) / crushFactor;
+                    const float xr = std::round(lastR * crushFactor) / crushFactor;
+                    l[i] = dryL[i] * (1.0f - mix) + xl * mix;
+                    r[i] = dryR[i] * (1.0f - mix) + xr * mix;
+                    ++holdCount;
+                }
+                break;
+            }
+            case FxKind::Phaser: {
+                const float rateHz = 0.5f + 2.0f * clampf(s.p.a, 0.0f, 1.0f);
+                const float depth = 0.5f + 0.5f * clampf(s.p.b, 0.0f, 1.0f);
+                const float mix = clampf(s.p.mix, 0.0f, 1.0f); // wet amount
+                const float freq = 1.0f / std::max(0.05f, std::min(0.95f, depth));
+                const float g0 = std::sin(freq * (float) kTwoPi);
+                std::vector<float> dryL(l, l + n), dryR(r, r + n);
+                for (int i = 0; i < n; ++i) {
+                    s.phasel += rateHz / (float) sr_;
+                    s.phaserR += rateHz / (float) sr_;
+                    if (s.phasel >= 1.0f) s.phasel -= 1.0f;
+                    if (s.phaserR >= 1.0f) s.phaserR -= 1.0f;
+                    const float lfo = std::sin((float) kTwoPi * s.phasel) * depth;
+                    const float gl = g0 * (1.0f + lfo) * 0.5f;
+                    const float gr = g0 * (1.0f - lfo) * 0.5f;
+                    const float dL = s.phDelL, dR = s.phDelR;
+                    const float wL = dryL[i] + gl * dL;
+                    const float wR = dryR[i] + gr * dR;
+                    s.phDelL = wL;
+                    s.phDelR = wR;
+                    const float yL = -gl * dryL[i] + gl * dL;
+                    const float yR = -gr * dryR[i] + gr * dR;
+                    l[i] = dryL[i] * (1.0f - mix) + yL * mix;
+                    r[i] = dryR[i] * (1.0f - mix) + yR * mix;
+                }
+                break;
+            }
+            case FxKind::EQ: {
+                // Peaking EQ: gain, frequency, q
+                const float gainDb = s.p.a * 20.0f; // -20..+20 dB
+                const float freqHz = 200.0f * std::pow(10.0f, s.p.b * 2.0f); // 200Hz..20kHz
+                const float q = 0.5f + 5.0f * clampf(s.p.c, 0.0f, 1.0f); // q 0.5..5.5
+                if (std::abs(freqHz - s.lastEQFreq) > 100.0f || std::abs(gainDb - s.lastEQGain) > 1.0f) {
+                    s.eqL = Biquad::peaking(sr_, freqHz, q, gainDb);
+                    s.eqR = Biquad::peaking(sr_, freqHz, q, gainDb);
+                    s.lastEQFreq = freqHz;
+                    s.lastEQGain = gainDb;
+                }
+                const float mix = clampf(s.p.mix, 0.0f, 1.0f);
+                std::vector<float> dryL(l, l + n), dryR(r, r + n);
+                for (int i = 0; i < n; ++i) {
+                    const float yl = s.eqL.tick(dryL[i]);
+                    const float yr = s.eqR.tick(dryR[i]);
+                    l[i] = dryL[i] * (1.0f - mix) + yl * mix;
+                    r[i] = dryR[i] * (1.0f - mix) + yr * mix;
+                }
+                break;
+            }
+            case FxKind::Width: {
+                // Stereo width via mid/side; mix = wet amount.
+                const float width = clampf(s.p.a, 0.0f, 1.0f); // 0=mono, 1=full width
+                const float mix = clampf(s.p.mix, 0.0f, 1.0f); // wet amount
+                std::vector<float> dryL(l, l + n), dryR(r, r + n);
+                for (int i = 0; i < n; ++i) {
+                    const float mid = (dryL[i] + dryR[i]) * 0.5f;
+                    const float side = (dryL[i] - dryR[i]) * 0.5f * width;
+                    const float wl = mid + side;
+                    const float wr = mid - side;
+                    l[i] = dryL[i] * (1.0f - mix) + wl * mix;
+                    r[i] = dryR[i] * (1.0f - mix) + wr * mix;
                 }
                 break;
             }

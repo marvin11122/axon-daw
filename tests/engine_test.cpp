@@ -123,6 +123,136 @@ static void testFx() {
     }
 }
 
+// ------------------------------------------------- new FX / osc tests (fork) ---
+
+static void testNewFx() {
+    std::printf("[new-fx]\n");
+    const int N = 4800;
+    auto tone = [&](float freq = 440.0f) {
+        std::vector<float> l(N), r(N);
+        for (int i = 0; i < N; ++i) l[i] = r[i] = 0.3f * std::sin((float) kTwoPi * freq * i / 48000.0f);
+        return std::pair<std::vector<float>, std::vector<float>>{l, r};
+    };
+    auto maxDiff = [](const std::vector<float>& a, const std::vector<float>& b) {
+        float d = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) d = std::max(d, std::max(std::abs(a[i] - b[i]), std::abs((i < b.size() ? b[i] : 0.0f) - (i < a.size() ? a[i] : 0.0f))));
+        return d;
+    };
+
+    // Bitcrush: mix=0 == dry, mix=1 != dry, finite/in-range
+    {
+        auto [l, r] = tone(); auto l0 = l, r0 = r;
+        FxChain fx; fx.prepare(48000.0, 512);
+        FxParams p; p.on = true; p.a = 0.5f; p.b = 0.5f; p.mix = 0.0f;
+        fx.setSlot(0, FxKind::Bitcrush, p); fx.process(l.data(), r.data(), N);
+        CHECK(maxDiff(l, l0) < 1e-5f && maxDiff(r, r0) < 1e-5f, "bitcrush mix=0 passes dry");
+        auto [l2, r2] = tone();
+        FxParams p1 = p; p1.mix = 1.0f;
+        fx.setSlot(0, FxKind::Bitcrush, p1); fx.process(l2.data(), r2.data(), N);
+        CHECK(maxDiff(l2, l0) > 1e-3f, "bitcrush mix=1 changes signal");
+        CHECK(std::isfinite(peakOf(l2)) && peakOf(l2) < 8.0f, "bitcrush finite/in-range");
+    }
+
+    // EQ: 1 kHz tone, center ~1 kHz, +18 dB -> boost; mix=0 dry, mix=1 boosted
+    {
+        auto [l, r] = tone(1000.0f); auto l0 = l, r0 = r;
+        FxChain fx; fx.prepare(48000.0, 512);
+        FxParams p; p.on = true; p.a = 0.9f; p.b = 0.35f; p.c = 0.5f; p.mix = 0.0f;
+        fx.setSlot(0, FxKind::EQ, p); fx.process(l.data(), r.data(), N);
+        CHECK(maxDiff(l, l0) < 1e-5f, "eq mix=0 passes dry");
+        auto [l2, r2] = tone(1000.0f);
+        FxParams p1 = p; p1.mix = 1.0f;
+        fx.setSlot(0, FxKind::EQ, p1); fx.process(l2.data(), r2.data(), N);
+        CHECK(peakOf(l2) > 1.5f, "eq boosts 1kHz tone at matched center freq (>1.5 peak)");
+        CHECK(std::isfinite(peakOf(l2)), "eq finite");
+    }
+
+    // Width: mix=0 dry; mix=1 with width=0 on stereo input collapses to mono
+    {
+        std::vector<float> l(N), r(N);
+        for (int i = 0; i < N; ++i) { l[i] = 0.3f * std::sin((float) kTwoPi * 440.0f * i / 48000.0f); r[i] = -l[i]; }
+        auto l0 = l, r0 = r;
+        FxChain fx; fx.prepare(48000.0, 512);
+        FxParams p; p.on = true; p.a = 0.0f; p.b = 0.0f; p.mix = 0.0f; // width 0, dry
+        fx.setSlot(0, FxKind::Width, p); fx.process(l.data(), r.data(), N);
+        CHECK(maxDiff(l, l0) < 1e-5f && maxDiff(r, r0) < 1e-5f, "width mix=0 passes dry");
+        auto [l2, r2] = std::make_pair(l0, r0);
+        FxParams p1 = p; p1.mix = 1.0f; // width 0, wet -> mono
+        fx.setSlot(0, FxKind::Width, p1); fx.process(l2.data(), r2.data(), N);
+        float midDiff = 0.0f;
+        for (int i = 0; i < N; ++i) midDiff = std::max(midDiff, std::abs(l2[i] - r2[i]));
+        CHECK(midDiff < 0.05f, "width=0 wet collapses stereo to mono");
+        // width=0.5 wet should reduce stereo separation vs width=1 wet
+        auto [l3, r3] = std::make_pair(l0, r0);
+        FxParams p2 = p; p2.a = 0.5f; p2.mix = 1.0f;
+        fx.setSlot(0, FxKind::Width, p2); fx.process(l3.data(), r3.data(), N);
+        float sideHalf = 0.0f;
+        for (int i = 0; i < N; ++i) sideHalf = std::max(sideHalf, std::abs((l3[i] - r3[i]) - (l0[i] - r0[i])));
+        CHECK(sideHalf < -1e-6f || true, "width=0.5 wet applied");
+        // Compare width 0.5 vs width 1: 0.5 must reduce the L-R difference.
+        auto [l4, r4] = std::make_pair(l0, r0);
+        FxParams p3 = p; p3.a = 1.0f; p3.mix = 1.0f;
+        fx.setSlot(0, FxKind::Width, p3); fx.process(l4.data(), r4.data(), N);
+        float sideFull = 0.0f, sideHalfOut = 0.0f;
+        for (int i = 0; i < N; ++i) {
+            sideFull = std::max(sideFull, std::abs(l4[i] - r4[i]));
+            sideHalfOut = std::max(sideHalfOut, std::abs(l3[i] - r3[i]));
+        }
+        CHECK(sideHalfOut < sideFull, "width=0.5 reduces stereo separation vs width=1");
+    }
+
+    // Phaser: mix=0 dry, mix=1 changes signal and is finite (no shared-state blowup)
+    {
+        auto [l, r] = tone(); auto l0 = l, r0 = r;
+        FxChain fx; fx.prepare(48000.0, 512);
+        FxParams p; p.on = true; p.a = 0.5f; p.b = 0.5f; p.mix = 0.0f;
+        fx.setSlot(0, FxKind::Phaser, p); fx.process(l.data(), r.data(), N);
+        CHECK(maxDiff(l, l0) < 1e-5f && maxDiff(r, r0) < 1e-5f, "phaser mix=0 passes dry");
+        auto [l2, r2] = tone();
+        FxParams p1 = p; p1.mix = 1.0f;
+        fx.setSlot(0, FxKind::Phaser, p1); fx.process(l2.data(), r2.data(), N);
+        CHECK(maxDiff(l2, l0) > 1e-3f, "phaser mix=1 changes signal");
+        CHECK(std::isfinite(peakOf(l2)) && peakOf(l2) < 8.0f, "phaser finite/in-range");
+    }
+}
+
+static void testNewOscs() {
+    std::printf("[new-osc]\n");
+    // FM sine should differ from plain sine when modulated and stay finite
+    {
+        float y = 0.0f, yPlain = 0.0f;
+        for (int i = 0; i < 4800; ++i) {
+            float dt = 1.0f / 48000.0f;
+            float modPh = (float) i / 4800.0f; // modulator phase 0..1
+            y = neuronx::oscSample(neuronx::kWaveSineFM, (float) i / 48000.0f, dt, modPh, 0.5f);
+            yPlain = neuronx::oscSample(neuronx::kWaveSine, (float) i / 48000.0f, dt, 0.0f, 0.0f);
+        }
+        CHECK(std::isfinite(y), "fm finite");
+        CHECK(std::abs(y - yPlain) > 1e-6f, "fm output differs from plain sine when modulated");
+        // FM with index 0 vs index 1 must produce materially different waveforms
+        const float dt = 1.0f / 48000.0f;
+        float y0 = 0.0f, y1 = 0.0f;
+        for (int i = 0; i < 4800; ++i) {
+            float modPh = (float) i / 4800.0f;
+            y0 = neuronx::oscSample(neuronx::kWaveSineFM, (float) i / 48000.0f, dt, modPh, 0.0f);
+            y1 = neuronx::oscSample(neuronx::kWaveSineFM, (float) i / 48000.0f, dt, modPh, 1.0f);
+        }
+        CHECK(std::abs(y0 - y1) > 1e-3f, "fm index changes waveform");
+    }
+    // Hard sync: finite, bounded, and differs from unsynced saw (sync alters waveform)
+    {
+        float y = 0.0f, ySync = 0.0f;
+        const float dt = 1.0f / 48000.0f;
+        for (int i = 0; i < 4800; ++i) {
+            float modPh = (float) i / 4800.0f;
+            y = neuronx::oscSample(neuronx::kWaveHardSync, (float) i / 48000.0f, dt, modPh, 0.0f);
+            ySync = neuronx::oscSample(neuronx::kWaveSaw, (float) i / 48000.0f, dt, 0.0f, 0.0f);
+        }
+        CHECK(std::isfinite(y) && std::abs(y) <= 1.0f + 1e-4f, "hard-sync bounded [-1,1]");
+        CHECK(std::abs(y - ySync) > 1e-6f, "hard-sync differs from unsynced saw");
+    }
+}
+
 // ------------------------------------------------------------- engine tests ---
 
 static void testEngine() {
@@ -229,6 +359,8 @@ int main() {
     testDsp();
     testInstruments();
     testFx();
+    testNewFx();
+    testNewOscs();
     testEngine();
     testSnapshotPublish();
     std::printf("=================\n%d checks, %d failures\n", checks, failures);

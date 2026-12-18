@@ -69,7 +69,18 @@ struct Snapshot {
 
 enum class InstKind : int { Synth = 0, Drum = 1, Sampler = 2, Vst = 3 };
 enum class ChannelMode : int { Steps = 0, Notes = 1 };
-enum class FxKind : int { Filter = 0, Drive = 1, Chorus = 2, Delay = 3, Reverb = 4, Comp = 5 };
+enum class FxKind : int { 
+    Filter = 0, 
+    Drive = 1, 
+    Chorus = 2, 
+    Delay = 3, 
+    Reverb = 4, 
+    Comp = 5,
+    Bitcrush = 6,
+    Phaser = 7,
+    EQ = 8,
+    Width = 9
+};
 
 struct FxParams {
     bool  on = false;
@@ -77,6 +88,7 @@ struct FxParams {
     float b = 0.5f;
     float c = 0.5f;
     float d = 0.5f;
+    float mix = 0.5f; // global mix wet/dry 0..1
 };
 
 // -------------------------------------------------------------- instruments ---
@@ -194,6 +206,10 @@ private:
         float chorusPhase = 0.0f, compEnv = 0.0f;
         Biquad eqL {}, eqR {};
         float lastCutoff = -1.0f, lastQ = -1.0f;
+        float lastEQFreq = 0.0f, lastEQGain = 0.0f;
+        // Phaser state (per-slot, thread-local to the audio thread via Slot)
+        float phasel = 0.0f, phaserR = 0.0f;
+        float phDelL = 0.0f, phDelR = 0.0f;
     };
     std::array<Slot, kMaxFxSlots> slots_ {};
     double sr_ = 48000.0;

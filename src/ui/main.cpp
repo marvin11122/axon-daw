@@ -136,6 +136,47 @@ struct App {
     int selectedPattern = 0;
     char status[512] = "ready";
 
+    // ---------------------------------------------------------------- undo ---
+    static constexpr size_t kUndoLimit = 64;
+    std::vector<Snapshot> undoStack, redoStack;
+    std::vector<std::array<ChannelState, kMaxChannels>> chUndoStack, chRedoStack;
+
+    void pushUndo() {
+        if (undoStack.size() >= kUndoLimit) undoStack.erase(undoStack.begin());
+        undoStack.push_back(song);
+        std::array<ChannelState, kMaxChannels> cs {};
+        for (int i = 0; i < kMaxChannels; ++i) cs[i] = engine.channel(i);
+        if (chUndoStack.size() >= kUndoLimit) chUndoStack.erase(chUndoStack.begin());
+        chUndoStack.push_back(cs);
+        redoStack.clear(); chRedoStack.clear();
+    }
+    void undo() {
+        if (undoStack.empty()) { setStatus("undo: nothing"); return; }
+        redoStack.push_back(song);
+        std::array<ChannelState, kMaxChannels> cs {};
+        for (int i = 0; i < kMaxChannels; ++i) cs[i] = engine.channel(i);
+        if (chRedoStack.size() >= kUndoLimit) chRedoStack.erase(chRedoStack.begin());
+        chRedoStack.push_back(cs);
+        song = std::move(undoStack.back()); undoStack.pop_back();
+        auto cs2 = std::move(chUndoStack.back()); chUndoStack.pop_back();
+        for (int i = 0; i < kMaxChannels; ++i) engine.channel(i) = cs2[i];
+        publish();
+        setStatus("undone");
+    }
+    void redo() {
+        if (redoStack.empty()) { setStatus("redo: nothing"); return; }
+        undoStack.push_back(song);
+        std::array<ChannelState, kMaxChannels> cs {};
+        for (int i = 0; i < kMaxChannels; ++i) cs[i] = engine.channel(i);
+        if (chUndoStack.size() >= kUndoLimit) chUndoStack.erase(chUndoStack.begin());
+        chUndoStack.push_back(cs);
+        song = std::move(redoStack.back()); redoStack.pop_back();
+        auto cs2 = std::move(chRedoStack.back()); chRedoStack.pop_back();
+        for (int i = 0; i < kMaxChannels; ++i) engine.channel(i) = cs2[i];
+        publish();
+        setStatus("redone");
+    }
+
     char projectPath[512] = "axon-project.axon";
     char exportPath[512] = "axon_export.wav";
     char samplePath[512] = "";
@@ -1026,7 +1067,7 @@ static void drawDrumSequencerView(App& app) {
 
     // AI Groove / Euclidean / Mutate
     static int aiSeed = 1337;
-    if (button("AI Groove", ButtonVariant::Primary, ImVec2(90, 24))) {
+    if (button("AI Groove", ButtonVariant::Primary, ImVec2(90, 24))) { app.pushUndo();
         uint32_t rng = (uint32_t)(++aiSeed * 2654435761u);
         int nCh = app.engine.channelCount();
         for (int c = 0; c < nCh; ++c) {
@@ -1117,19 +1158,19 @@ static void drawDrumSequencerView(App& app) {
 
         // Fill / Clear / Shift buttons
         ImGui::SameLine(0, 4);
-        if (smallButton("Fill")) {
+        if (smallButton("Fill")) { app.pushUndo();
             for (int s = 0; s < len; s += 4) {
                 pat.grid[(size_t) ch][(size_t) s] = Step { true, 0, 0.9f };
             }
             app.publish();
         }
         ImGui::SameLine(0, 2);
-        if (smallButton("Clr")) {
+        if (smallButton("Clr")) { app.pushUndo();
             for (int s = 0; s < len; ++s) pat.grid[(size_t) ch][(size_t) s] = Step{};
             app.publish();
         }
         ImGui::SameLine(0, 2);
-        if (smallButton("<<")) {
+        if (smallButton("<<")) { app.pushUndo();
             // Shift left
             Step tmp = pat.grid[(size_t) ch][0];
             for (int s = 0; s < len - 1; ++s) pat.grid[(size_t) ch][s] = pat.grid[(size_t) ch][s + 1];
@@ -1137,7 +1178,7 @@ static void drawDrumSequencerView(App& app) {
             app.publish();
         }
         ImGui::SameLine(0, 2);
-        if (smallButton(">>")) {
+        if (smallButton(">>")) { app.pushUndo();
             // Shift right
             Step tmp = pat.grid[(size_t) ch][len - 1];
             for (int s = len - 1; s > 0; --s) pat.grid[(size_t) ch][s] = pat.grid[(size_t) ch][s - 1];
@@ -1201,7 +1242,7 @@ static void drawDrumSequencerView(App& app) {
             auto [leftClicked, rightClicked] = stepButton(s, &st.velocity, voice.color, stepW, isCur, true);
             ImGui::PopID();
 
-            if (leftClicked || rightClicked) {
+            if (leftClicked || rightClicked) { app.pushUndo();
                 st.on = st.velocity > 0.0f;
                 if (st.on && st.velocity <= 0.0f) st.velocity = 0.85f;
                 app.publish();
@@ -1243,10 +1284,7 @@ static void drawSynthLabView(App& app) {
         ImGui::Dummy(ImVec2(0, 60));
         ImGui::TextColored(toVec4(TEXT_DIM), "Select a Synth channel to edit parameters");
         ImGui::Dummy(ImVec2(0, 20));
-        if (button("Load Synth", ButtonVariant::Primary, ImVec2(120, 32))) {
-            app.engine.loadSynth(ch, 0);
-            app.publish();
-        }
+        if (button("Load Synth", ButtonVariant::Primary, ImVec2(120, 32))) { app.pushUndo(); app.engine.loadSynth(ch, 0); app.publish(); }
         ImGui::PopStyleColor();
         ImGui::EndChild();
         return;
@@ -1572,7 +1610,7 @@ static void drawMixer(App& app) {
             // Fader
             float meterH = ImGui::GetContentRegionAvail().y - 40;
             float gain = cs.gain;
-            if (ImGui::VSliderFloat("##fader", ImVec2(24, meterH), &gain, 0, 1.5f, "")) cs.gain = gain;
+            if (ImGui::VSliderFloat("##fader", ImVec2(24, meterH), &gain, 0, 1.5f, "")) { app.pushUndo(); cs.gain = gain; }
             ImGui::SameLine(0, 6);
 
             // Meter
@@ -1648,9 +1686,9 @@ static void drawInspector(App& app) {
             if (kind == (int)InstKind::Synth) {
                 int preset = 0;
                 if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) preset = si->presetIndex();
-                app.engine.loadSynth(ch, preset);
+                app.pushUndo(); app.engine.loadSynth(ch, preset);
             } else if (kind == (int)InstKind::Drum) {
-                app.engine.loadDrums(ch);
+                app.pushUndo(); app.engine.loadDrums(ch);
             }
         }
 
@@ -1668,9 +1706,9 @@ static void drawInspector(App& app) {
 
         // Gain/Pan
         float gain = cs.gain;
-        if (slider("Gain", &gain, 0, 1.5f, "%.2f", false, 0, ACCENT_ORANGE)) cs.gain = gain;
+        if (slider("Gain", &gain, 0, 1.5f, "%.2f", false, 0, ACCENT_ORANGE)) { app.pushUndo(); cs.gain = gain; }
         float pan = cs.pan;
-        if (slider("Pan", &pan, -1, 1, "%.2f", false, 0, ACCENT_CYAN)) cs.pan = pan;
+        if (slider("Pan", &pan, -1, 1, "%.2f", false, 0, ACCENT_CYAN)) { app.pushUndo(); cs.pan = pan; }
 
         // Synth presets
         if (cs.kind == InstKind::Synth) {
@@ -1687,7 +1725,7 @@ static void drawInspector(App& app) {
                                   std::string(presets[(size_t)i].category).c_str());
                     if (ImGui::Selectable(buf, i == cur)) {
                         if (auto* si = dynamic_cast<SynthInstrument*>(app.engine.instrument(ch))) si->loadPreset(i);
-                        else app.engine.loadSynth(ch, i);
+                        else { app.pushUndo(); app.engine.loadSynth(ch, i); }
                     }
                     if (i == cur) ImGui::SetItemDefaultFocus();
                 }
@@ -1713,34 +1751,27 @@ static void drawInspector(App& app) {
             ImGui::PushID(s);
             FxParams& p = cs.fx[s];
             bool on = p.on;
-            if (ImGui::Checkbox("##fx_on", &on)) {
-                p.on = on;
-                app.engine.setFx(ch, s, (FxKind)app.fxKind[ch][s], p);
-            }
+            if (ImGui::Checkbox("##fx_on", &on)) { app.pushUndo(); p.on = on; app.engine.setFx(ch, s, (FxKind)app.fxKind[ch][s], p); }
             ImGui::SameLine();
             int fk = app.fxKind[ch][s];
             ImGui::SetNextItemWidth(-1);
-            if (ImGui::Combo("##fx_kind", &fk, kFxNames, 6)) {
-                app.fxKind[ch][s] = fk;
-                p.on = true;
-                app.engine.setFx(ch, s, (FxKind)fk, p);
-            }
+            if (ImGui::Combo("##fx_kind", &fk, kFxNames, 6)) { app.pushUndo(); app.fxKind[ch][s] = fk; p.on = true; app.engine.setFx(ch, s, (FxKind)fk, p); }
 
             // Param sliders
             float v;
             char id[32];
             std::snprintf(id, sizeof(id), "%s##a%d", kFxLabels[fk][0], s);
-            v = p.a; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.a = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+            v = p.a; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { app.pushUndo(); p.a = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
             ImGui::SameLine();
             std::snprintf(id, sizeof(id), "%s##b%d", kFxLabels[fk][1], s);
-            v = p.b; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.b = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+            v = p.b; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { app.pushUndo(); p.b = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
 
             std::snprintf(id, sizeof(id), "%s##c%d", kFxLabels[fk][2], s);
-            v = p.c; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.c = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+            v = p.c; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { app.pushUndo(); p.c = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
             if (kFxLabels[fk][3][0]) {
                 ImGui::SameLine();
                 std::snprintf(id, sizeof(id), "%s##d%d", kFxLabels[fk][3], s);
-                v = p.d; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { p.d = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
+                v = p.d; if (slider(id, &v, 0, 1, "%.2f", false, 0, ACCENT_CYAN)) { app.pushUndo(); p.d = v; app.engine.setFx(ch, s, (FxKind)fk, p); }
             }
             ImGui::PopID();
         }
@@ -2109,6 +2140,9 @@ int main(int argc, char** argv) {
                     std::string err; app.exportWav(app.exportPath, err);
                     app.setStatus(err.empty() ? "Exported" : "Export failed: " + err);
                 }
+                // Undo / Redo
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_Z && ctrl && !shift) app.undo();
+                else if (ev.key.keysym.scancode == SDL_SCANCODE_Z && ctrl && shift) app.redo();
 
                 // Command palette
                 else if (ev.key.keysym.scancode == SDL_SCANCODE_K && ctrl) {

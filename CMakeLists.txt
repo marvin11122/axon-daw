@@ -10,7 +10,7 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-set(AXON_WARNINGS -Wall -Wextra -Wno-unused-parameter)
+set(AXON_WARNINGS -Wall -Wextra -Wno-unused-parameter -Wno-narrowing)
 set(AXON_RELEASE_FLAGS -O3 -fno-math-errno -ffp-contract=fast)
 
 # ---------------------------------------------------------------- core -------
@@ -90,12 +90,12 @@ if(AXON_BUILD_UI)
     add_executable(axon_integration_test tests/integration_test.cpp)
     target_compile_definitions(axon_integration_test PRIVATE INIT_CLASS_IID=1)
     target_link_libraries(axon_integration_test PRIVATE axon_core axon_vst3 ${CMAKE_DL_LIBS})
-    target_compile_options(axon_integration_test PRIVATE -Wno-unused-parameter)
+    target_compile_options(axon_integration_test PRIVATE ${AXON_WARNINGS} -Wno-unused-parameter)
 
     add_executable(axon_vst3_test tests/vst3_host_test.cpp)
     target_compile_definitions(axon_vst3_test PRIVATE INIT_CLASS_IID=1)
     target_link_libraries(axon_vst3_test PRIVATE axon_vst3)
-    target_compile_options(axon_vst3_test PRIVATE -Wno-unused-parameter)
+    target_compile_options(axon_vst3_test PRIVATE ${AXON_WARNINGS} -Wno-unused-parameter)
   else()
     message(STATUS "GUI: disabled (SDL2 not found)")
   endif()
