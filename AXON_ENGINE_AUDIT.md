@@ -95,7 +95,7 @@ Kern-Garantie: `Engine::process` schreibt absolut in den Ausgabebuffer, allokier
 | `held_.reserve(256)` | axon.cpp:prepare | Startup | n/a (vor RT) | — |
 | `held_` push_back (alt) | axon.cpp (vor F2) | pro Note | **NEIN** (realloc >256) | **F2 FIXED** → `std::array<Held,256]+heldCount_` |
 | `dryL/dryR` `std::vector` (alt) | axon.cpp:FxChain::process | pro FX-Block | **NEIN** (malloc/free pro Aufruf) | **F1 FIXED** → `std::array`-Scratch + Chunking |
-| `im.events.events.reserve(numEvents)` | vst3_host.cpp:Instance::process | pro VST3-Block | Grenzfall (klein, aber nicht garantiert vermieden) | **OFFEN (F3)** |
+| `im.events.events.reserve(numEvents)` | vst3_host.cpp:Instance::process | pro VST3-Block | Grenzfall (klein, aber nicht garantiert vermieden) | **F3 FIXED** (a51264a) → Kapazität in `create()` vorreserviert, `process()` capped |
 | `renderOffline: out.assign(total*2, 0.0f)` | axon.cpp:renderOffline | Offline-Export | n/a (nicht RT) | — |
 | `std::make_shared<Snapshot>` | main.cpp / Engine::publish | UI-Thread | n/a (nicht RT) | — |
 | `std::make_shared<Instrument/FxChain>` | axon.cpp:setChannelInstrument/setFx | UI-Thread (Laden) | n/a (nicht RT) | — |
@@ -109,9 +109,9 @@ Kern-Garantie: `Engine::process` schreibt absolut in den Ausgabebuffer, allokier
 
 | Objekt | Besitzer (Schreiber) | Leser | Synchronisation |
 |--------|---------------------|-------|-----------------|
-| `snapshot_` | UI (`publish`, `atomic_store` release) | Audio (`atomic_load` acquire, 1×/Callback) | lock-free SPSC |
-| `instruments_[ch]` | UI (`setChannelInstrument`, `atomic_store`) | Audio (`load`) | `std::atomic<std::shared_ptr<Instrument>>` [F6 FIXED] |
-| `fx_[ch]` | UI (`setFx`, `atomic_store`) | Audio (`load`) | `std::atomic<std::shared_ptr<FxChain>>` [F6 FIXED] |
+| `snapshot_` | UI (`publish`, `atomic_store` release) | Audio (`atomic_load` acquire, 1×/Callback) | lock-free SPSC (gemessen nicht lock-free, 1×/Callback — geringes Risiko) |
+| `instruments_[ch]` | UI (`setChannelInstrument`, `atomic_store`) | Audio (`load`) | `std::atomic<std::shared_ptr<Instrument>>` [F6 TEILWEISE — nicht lock-free, §10] |
+| `fx_[ch]` | UI (`setFx`, `atomic_store`) | Audio (`load`) | `std::atomic<std::shared_ptr<FxChain>>` [F6 TEILWEISE — nicht lock-free, §10] |
 | `channels_[ch]` (mode, basePitch, gain, pan, mute, solo) | UI (`main.cpp`) | Audio (`process`) | atomare Skalare [F5 FIXED] |
 | `channels_[ch]` (name, kind, isDrumKit, vstPath, fx) | UI (`main.cpp`) | UI nur (nicht im Audio-Pfad gelesen) | UI-seitig, kein Audio-Race |
 | `held_` | Audio nur | Audio nur | audio-thread-lokal, kein Cross-Thread-Zugriff |
@@ -161,12 +161,12 @@ Instance::~Instance / shutdown            [Shutdown, UI-Thread]
 | F3 | `vst3_host.cpp:Instance::process` `events.reserve(numEvents)` | Heap-Allokation im VST3-Prozess-Pfad (nicht garantiert vermieden) | P1 | OFFEN |
 | F4 | `Instance::process` `std::lock_guard(pendingMutex)` + `setParam` hält dasselbe Mutex | Audio-Thread blockiert, wenn UI Mutex hält → Priority-Inversion/XRUN | P0 | **FIXED** (198320d) → lock-free SPSC Double-Buffer |
 | F5 | `channels_` plain: UI schreibt / Audio liest (mode, basePitch, gain, pan, mute, solo) | Formal Data Race (UB); auf x86-64 aligned-Scalar-Reads hardware-atomar, aber nicht standard-garantiert | P0/P1 | **FIXED** (6f8409f) → atomare Skalare + custom copy |
-| F6 | `std::atomic_load/store` auf `shared_ptr` (instruments_/fx_) | C++20-deprecated Free-Functions; inkonsistent zu `snapshot_` | P1 | **FIXED** (19d8563) → `std::atomic<shared_ptr>` + `.load()/.store()` |
+| F6 | `std::atomic_load/store` auf `shared_ptr` (instruments_/fx_) | C++20-deprecated Free-Functions; inkonsistent zu `snapshot_` | P1 | **TEILWEISE** (19d8563) → `std::atomic<shared_ptr>` + `.load()/.store()`; **ABER** gemessen: `is_lock_free()==0` auf dieser Plattform → `.load()/.store()` können intern sperren, nicht RT-sicher. Muss ersetzt werden (z.B. Kommandosnapshot statt shared_ptr-Swap im RT-Pfad). |
 | F7 | Audio-Thread hält lokale `shared_ptr`-Kopien (`snapHolder`, `inst`); UI swap kann letzte Referenz sein → Destruktor läuft im Audio-Callback (Instrument-Vektoren/Strings, Snapshot-Playlist/Notes) | Unkontrollierte Deallokation im RT-Thread (nur wenn UI bereits Referenz fallen ließ) | P1 | OFFEN |
-| F8 | `std::atomic<shared_ptr>` lock-free, aber wait-free nicht standard-garantiert | Portabilität/Documentation | Doku | OFFEN (Doku-Pflicht) |
+| F8 | `std::atomic<shared_ptr>` lock-free, aber wait-free nicht standard-garantiert | Portabilität/Documentation | Doku | **DONE** (siehe §10: gemessene is_lock_free-Werte) |
 
-**Akute Crash-Risiken:** keine mehr im Audio-Callback nach F1+F2+F4+F5+F6.  
-**Verbleibend:** F3 (VST3-Event-Reserve), F7 (RT-Destruktion), F8 (Dokumentation).
+**Akute Crash-Risiken:** keine mehr im Audio-Callback nach F1+F2+F4+F5. F6 entfernt zwar die Deprecation-Warnung, führt aber `std::atomic<shared_ptr>` (gemessen `is_lock_free()==0`) in den RT-Pfad ein → potenzielle blockierende Lade-/Speichervorgänge; **nicht als gelöst betrachten bis Ersatz (Kommandosnapshot) implementiert.**
+**Verbleibend:** F3 (VST3-Event-Reserve), F6 RT-Sicherheit (atomic<shared_ptr> nicht lock-free), F7 (RT-Destruktion), F8 (Doku → siehe §10).
 
 ---
 
@@ -193,10 +193,10 @@ Instance::~Instance / shutdown            [Shutdown, UI-Thread]
 | 2 | F4 | VST3 `pendingMutex` aus `process()` entfernen → lock-free SPSC Double-Buffer | 198320d | DONE |
 | 3 | F2 | `held_` → festes `std::array<Held,256]` + `heldCount_`, Drop bei Overflow | d17dd2c | DONE |
 | 4 | F5 | `channels_` Audio-Read-Skalare atomar (`mode`, `basePitch`, `gain`, `pan`, `mute`, `solo`) | 6f8409f | DONE |
-| 5 | F6 | `std::atomic_load/store` auf `shared_ptr` → `std::atomic<shared_ptr>` + `.load()/.store()` | 19d8563 | DONE |
-| 6 | F3 | VST3 `events.reserve` → vorallozierter Event-Puffer fester Kapazität | — | OFFEN |
+| 5 | F6 | `std::atomic_load/store` auf `shared_ptr` → `std::atomic<shared_ptr>` + `.load()/.store()` | 19d8563 | TEILWEISE — entfernt Deprecation, aber `atomic<shared_ptr>` nicht lock-free (§10); RT-Sicherheit offen |
+| 6 | F3 | VST3 `events.reserve` → vorallozierter Event-Puffer fester Kapazität | a51264a | DONE |
 | 7 | F7 | Retired-Instruments-Liste / deferred destruction (UI-Thread räumt auf, kein Destruktor im Callback) | — | OFFEN |
-| 8 | F8 | Tatsächliche Synchronisations-Garantien (lock-free vs. wait-free) dokumentieren | — | OFFEN (Doku) |
+| 8 | F8 | Tatsächliche Synchronisations-Garantien (lock-free vs. wait-free) dokumentieren | — | DONE (§10 mit gemessenen Werten) |
 
 **Regel:** Jeder Fix = eigener, reviewbarer Commit mit Test. Kein Commit/Push ohne Autorisierung.
 
@@ -204,9 +204,23 @@ Instance::~Instance / shutdown            [Shutdown, UI-Thread]
 
 ## 9. Offene Fragen / Unsicherheiten
 
-- `std::atomic<float>` / `std::atomic<bool>` sind auf x86-64/libstdc++ lock-free, `is_lock_free()` nicht explizit geprüft (F8-Doku).
+- `std::atomic<float>` / `std::atomic<bool>` / `std::atomic<int>` sind auf x86-64/libstdc++ lock-free (gemessen, siehe §10).
+- `std::atomic<std::shared_ptr<T>>` ist **nicht** lock-free (gemessen `is_lock_free()==0`) → `.load()/.store()` können intern sperren; nicht RT-sicher. F6-Ersatz erforderlich (Kommandosnapshot statt shared_ptr-Swap im RT-Pfad).
 - VST3-Plugin `processor->process(data)` ist Blackbox; RT-Sicherheit des Plugins selbst nicht verifiziert (audit "Nicht geprüft").
 - Kein ThreadSanitizer/ASAN-Lauf in dieser Sitzung (geplante MILESTONE 6).
 - GUI (`axon`) läuft nicht ohne Display; Laufzeitverhalten der Oberfläche nicht verifiziert.
+
+## 10. Gemessene Synchronisations-Garantien (F8)
+
+Gemessen auf Debian 13.7 (Trixie), g++ 14.2.0, x86_64, libstdc++:
+
+| Typ | `is_lock_free()` | RT-sicher im Callback? |
+|-----|-----------------|------------------------|
+| `std::atomic<float>` | 1 | Ja |
+| `std::atomic<bool>` | 1 | Ja |
+| `std::atomic<int>` | 1 | Ja |
+| `std::atomic<std::shared_ptr<T>>` | **0** | **Nein** (kann intern sperren) |
+
+Konsequenz: `instruments_`/`fx_` (`std::atomic<std::shared_ptr<...>>`) sind **nicht** RT-sicher; F6 muss überarbeitet werden (kein shared_ptr-Swap im Audio-Callback). `snapshot_` (ebenfalls `std::atomic<shared_ptr>`) wird nur 1× pro Callback gelesen — geringeres, aber nicht nulles Risiko.
 
 ---
