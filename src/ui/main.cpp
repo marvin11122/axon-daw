@@ -18,6 +18,7 @@
 #include "audio_alsa.h"
 #include "vst3_host.h"
 #include "vst_instrument.h"
+#include "vst3_window_manager.h"
 #include "fl_layout.h"
 #include "fl_theme.h"
 
@@ -150,8 +151,8 @@ struct App {
     int heldPianoNote = -1;
     std::map<int, int> heldComputerNotes;   // scancode -> midi
 
-    // VST editor windows (X11 embed)
-    std::map<int, SDL_Window*> vstWindows;
+    // Floating VST3 editor windows: SDL top-level + native X11 child.
+    ui::PluginWindowManager vstWindows;
     std::mutex resizeMutex;
     std::map<int, std::pair<int, int>> pendingResizes;
 
@@ -251,37 +252,16 @@ struct App {
     bool openVstEditor(int ch, std::string& err) {
         VstInstrument* vi = vstFor(ch);
         if (!vi || !vi->vst()) { err = "channel is not a VST"; return false; }
-        if (vstWindows.count(ch)) { closeVstEditor(ch); return true; }
-        int w = 800, h = 500;
-        vi->vst()->editorSize(w, h);
-        w = std::clamp(w, 320, 1100);
-        h = std::clamp(h, 240, 800);
-        SDL_Window* win = SDL_CreateWindow(vi->displayName().c_str(),
-                                           SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                                           w, h, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
-        if (!win) { err = SDL_GetError(); return false; }
-        const Uint32 id = SDL_GetWindowID(win);
-        if (!vi->vst()->openEditor((void*) (uintptr_t) id, err)) {
-            SDL_DestroyWindow(win);
-            return false;
+        if (vstWindows.contains(ch)) {
+            closeVstEditor(ch);
+            return true;
         }
-        vstWindows[ch] = win;
-        return true;
+        return vstWindows.open(ch, vi->vst(), vi->displayName(), err);
     }
 
-    void closeVstEditor(int ch) {
-        auto it = vstWindows.find(ch);
-        if (it == vstWindows.end()) return;
-        if (VstInstrument* vi = vstFor(ch)) if (vi->vst()) vi->vst()->closeEditor();
-        SDL_DestroyWindow(it->second);
-        vstWindows.erase(it);
-    }
+    void closeVstEditor(int ch) { vstWindows.close(ch); }
 
-    void closeAllVstEditors() {
-        std::vector<int> keys;
-        for (auto& kv : vstWindows) keys.push_back(kv.first);
-        for (int ch : keys) closeVstEditor(ch);
-    }
+    void closeAllVstEditors() { vstWindows.closeAll(); }
 
     // ------------------------------------------------------------ Project I/O ---
 
@@ -1750,7 +1730,7 @@ static void drawInspector(App& app) {
             ImGui::SeparatorText("VST3");
             ImGui::Text("%s", vi->displayName().c_str());
             bool hasEd = vi->vst()->hasEditor();
-            bool edOpen = app.vstWindows.count(ch);
+            bool edOpen = app.vstWindows.contains(ch);
             if (edOpen) {
                 if (button("Close Editor", ButtonVariant::Secondary)) app.closeVstEditor(ch);
             } else if (hasEd && button("Open Editor", ButtonVariant::Primary)) {
@@ -2052,21 +2032,8 @@ int main(int argc, char** argv) {
     while (!quit) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            // VST editor window events
-            bool handledEditor = false;
-            for (auto& kv : app.vstWindows) {
-                if (ev.type == SDL_WINDOWEVENT && ev.window.windowID == SDL_GetWindowID(kv.second)) {
-                    if (ev.window.event == SDL_WINDOWEVENT_CLOSE) {
-                        app.closeVstEditor(kv.first);
-                        handledEditor = true;
-                    } else if (ev.window.event == SDL_WINDOWEVENT_RESIZED) {
-                        if (VstInstrument* vi = app.vstFor(kv.first))
-                            if (vi->vst()) vi->vst()->updateEditorSize(ev.window.data1, ev.window.data2);
-                    }
-                    break;
-                }
-            }
-            if (handledEditor) continue;
+            // Floating VST3 windows own their close/resize/expose events.
+            if (app.vstWindows.handleEvent(ev)) continue;
 
             ImGui_ImplSDL2_ProcessEvent(&ev);
             if (ev.type == SDL_QUIT) quit = true;
@@ -2141,14 +2108,8 @@ int main(int argc, char** argv) {
         {
             std::map<int, std::pair<int, int>> pending;
             { std::lock_guard<std::mutex> lk(app.resizeMutex); pending = std::move(app.pendingResizes); app.pendingResizes.clear(); }
-            for (auto& [ch, sz] : pending) {
-                auto it = app.vstWindows.find(ch);
-                if (it != app.vstWindows.end()) {
-                    SDL_SetWindowSize(it->second, std::clamp(sz.first, 160, 2000), std::clamp(sz.second, 120, 1400));
-                    if (VstInstrument* vi = app.vstFor(ch))
-                        if (vi->vst()) vi->vst()->updateEditorSize(sz.first, sz.second);
-                }
-            }
+            for (auto& [ch, sz] : pending)
+                app.vstWindows.applyResize(ch, sz.first, sz.second);
         }
 
         ImGui_ImplOpenGL2_NewFrame();
