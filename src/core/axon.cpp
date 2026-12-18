@@ -521,7 +521,8 @@ Engine::~Engine() = default;
 void Engine::prepare(double sampleRate, int maxBlock) {
     sampleRate_ = sampleRate > 0 ? sampleRate : 48000.0;
     maxBlock_ = std::min(maxBlock > 0 ? maxBlock : 512, kMaxBlockSize);
-    held_.reserve(256);
+    heldCount_ = 0;
+    heldOverflow_ = 0;
     for (int i = 0; i < kMaxChannels; ++i) {
         auto inst = instruments_[(size_t) i].load();
         if (inst) inst->prepare(sampleRate_, maxBlock_);
@@ -547,7 +548,7 @@ void Engine::play() {
         nextStepSample_ = 0;
         currentStep_ = 0;
         lastPattern_ = -1;
-        held_.clear();
+        heldCount_ = 0;
     }
     playing_.store(true);
 }
@@ -559,7 +560,7 @@ void Engine::stop() {
         auto inst = instruments_[(size_t) i].load();
         if (inst) inst->allNotesOff();
     }
-    held_.clear();
+    heldCount_ = 0;
 }
 
 void Engine::setPosition(double beats) { playheadBeats_.store(beats); }
@@ -670,6 +671,12 @@ std::vector<Engine::CapturedMidi> Engine::takeMidiCapture() {
     return out;
 }
 
+void Engine::holdNote(int ch, int pitch, int64_t offAtSample) {
+    if (heldCount_ >= kHeldCap) { ++heldOverflow_; return; } // RT-safe drop when full
+    held_[(size_t) heldCount_] = Held { ch, pitch, offAtSample };
+    ++heldCount_;
+}
+
 void Engine::triggerChannel(int ch, const Snapshot& /*s*/, const PatternData& pat, int step, int sampleOffset) {
     auto inst = instruments_[(size_t) ch].load();
     if (!inst) return;
@@ -677,7 +684,7 @@ void Engine::triggerChannel(int ch, const Snapshot& /*s*/, const PatternData& pa
     if (!st.on) return;
     const int pitch = clampf((float) (channels_[(size_t) ch].basePitch + st.pitch), 0.0f, 127.0f);
     inst->noteOn(pitch, st.velocity);
-    held_.push_back(Held { ch, pitch, sampleClock_ + (int64_t) (stepSamples() * 0.9) });
+    holdNote(ch, pitch, sampleClock_ + (int64_t) (stepSamples() * 0.9));
 }
 
 void Engine::releaseChannel(int ch, int pitch) {
@@ -710,12 +717,17 @@ void Engine::process(float* outL, float* outR, int numSamples) {
                     if (inst) {
                         if (ln.on) {
                             inst->noteOn(ln.pitch, ln.vel);
-                            held_.push_back(Held { ln.ch, ln.pitch,
-                                sampleClock_ + (int64_t) (sampleRate_ * 3.0) });
+                            holdNote(ln.ch, ln.pitch,
+                                     sampleClock_ + (int64_t) (sampleRate_ * 3.0));
                         } else {
                             inst->noteOff(ln.pitch);
-                            for (auto it = held_.begin(); it != held_.end(); ++it)
-                                if (it->ch == ln.ch && it->pitch == ln.pitch) { held_.erase(it); break; }
+                            for (uint32_t i = 0; i < heldCount_; ++i) {
+                                if (held_[(size_t) i].ch == ln.ch && held_[(size_t) i].pitch == ln.pitch) {
+                                    held_[(size_t) i] = held_[(size_t) (heldCount_ - 1)];
+                                    --heldCount_;
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -755,8 +767,8 @@ void Engine::process(float* outL, float* outR, int numSamples) {
                         for (const auto& nt : pat.notes[(size_t) ch]) {
                             if (nt.start == (uint16_t) patStep) {
                                 if (inst) inst->noteOn(nt.pitch, nt.vel / 127.0f);
-                                held_.push_back(Held { ch, nt.pitch,
-                                    sampleClock_ + (int64_t) ((double) nt.length * spStep * 0.95) });
+                                holdNote(ch, nt.pitch,
+                                         sampleClock_ + (int64_t) ((double) nt.length * spStep * 0.95));
                             }
                         }
                     }
@@ -775,11 +787,11 @@ void Engine::process(float* outL, float* outR, int numSamples) {
         }
 
         // --- note offs ---
-        for (size_t i = 0; i < held_.size();) {
-            if (held_[i].offAtSample <= sampleClock_ + n) {
-                releaseChannel(held_[i].ch, held_[i].pitch);
-                held_[i] = held_.back();
-                held_.pop_back();
+        for (uint32_t i = 0; i < heldCount_;) {
+            if (held_[(size_t) i].offAtSample <= sampleClock_ + n) {
+                releaseChannel(held_[(size_t) i].ch, held_[(size_t) i].pitch);
+                held_[(size_t) i] = held_[(size_t) (heldCount_ - 1)];
+                --heldCount_;
             } else {
                 ++i;
             }
@@ -841,7 +853,7 @@ std::vector<float> Engine::renderOffline(double seconds, bool fromStart) {
         sampleClock_ = 0;
         nextStepSample_ = 0;
         currentStep_ = 0;
-        held_.clear();
+        heldCount_ = 0;
     }
     playing_.store(true);
     int done = 0;

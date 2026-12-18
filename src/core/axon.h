@@ -319,6 +319,7 @@ private:
     void renderControlBlock(float* l, float* r, int n);
     void triggerChannel(int ch, const Snapshot& s, const PatternData& pat, int step, int sampleOffset);
     void releaseChannel(int ch, int pitch);
+    void holdNote(int ch, int pitch, int64_t offAtSample);
 
     std::atomic<std::shared_ptr<Snapshot>> snapshot_;
     std::atomic<bool> playing_ { false };
@@ -346,7 +347,10 @@ private:
     int currentStep_ = 0;
     int lastPattern_ = -1;
     struct Held { int ch; int pitch; int64_t offAtSample; };
-    std::vector<Held> held_;
+    static constexpr int kHeldCap = 256;       // hard cap: no RT reallocation
+    std::array<Held, kHeldCap> held_{};
+    uint32_t heldCount_ = 0;    // active held notes
+    uint32_t heldOverflow_ = 0; // notes dropped when the cap is exceeded
     std::array<float, kMaxBlockSize> tmpL_ {}, tmpR_ {};
 
     // MIDI capture ring (SPSC)
