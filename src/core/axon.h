@@ -291,10 +291,14 @@ public:
 
     // --- song / snapshot ---
     void publish(std::shared_ptr<Snapshot> snap) {
-        snapshot_.store(std::move(snap), std::memory_order_release);
+        auto old = snapshotOwner_;
+        snapshotOwner_ = std::move(snap);
+        snapshotPtr_.store(snapshotOwner_.get(), std::memory_order_release);
+        if (old) retireSnapshot(std::move(old));   // F7: alte Snapshot nicht im RT-Thread zerstören
+        drainRetired();
     }
-    std::shared_ptr<const Snapshot> snapshot() const {
-        return snapshot_.load(std::memory_order_acquire);
+    const Snapshot* snapshot() const {
+        return snapshotPtr_.load(std::memory_order_acquire);
     }
     void setBpm(double bpm);   // convenience: clone + bump tempo
 
@@ -346,8 +350,14 @@ private:
     void triggerChannel(int ch, const Snapshot& s, const PatternData& pat, int step, int sampleOffset);
     void releaseChannel(int ch, int pitch);
     void holdNote(int ch, int pitch, int64_t offAtSample);
+    // F7: deferred destruction (aufgerufen vom UI/non-RT-Thread).
+    void retireSnapshot(std::shared_ptr<const Snapshot> snap);
+    void retireInstrument(std::shared_ptr<Instrument> inst);
+    void retireFxChain(std::shared_ptr<FxChain> fx);
+    void drainRetired();   // gibt Objekte frei, deren Epoche hinter der Audio-Epoche liegt
 
-    std::atomic<std::shared_ptr<Snapshot>> snapshot_;
+    std::atomic<const Snapshot*> snapshotPtr_ { nullptr };
+    std::shared_ptr<const Snapshot> snapshotOwner_ {};   // UI-Thread hält Besitz (F7)
     std::atomic<bool> playing_ { false };
 
     std::atomic<double> playheadBeats_ { 0.0 };
@@ -357,8 +367,15 @@ private:
 
     std::atomic<int> channelCount_ { 8 };
     std::array<ChannelState, kMaxChannels> channels_ {};
-    std::array<std::atomic<std::shared_ptr<Instrument>>, kMaxChannels> instruments_ {};
-    std::array<std::atomic<std::shared_ptr<FxChain>>, kMaxChannels> fx_ {};
+    std::array<std::atomic<Instrument*>, kMaxChannels> instruments_ {};   // RT liest Roh-Zeiger (lock-free)
+    std::array<std::atomic<FxChain*>, kMaxChannels> fx_ {};               // RT liest Roh-Zeiger (lock-free)
+    std::array<std::shared_ptr<Instrument>, kMaxChannels> instrumentOwners_ {}; // Besitz (UI-Thread, keine RT-Zerstörung)
+    std::array<std::shared_ptr<FxChain>, kMaxChannels> fxOwners_ {};      // Besitz (UI-Thread)
+    std::atomic<uint64_t> gcEpoch_ { 0 };                                 // Audio-Block-Epoche (F7)
+    // Zurückgegebene Objekte: Zerstörung auf nicht-RT-Thread verschoben.
+    std::vector<std::pair<uint64_t, std::shared_ptr<const Snapshot>>> retiredSnapshots_ {};
+    std::vector<std::pair<uint64_t, std::shared_ptr<Instrument>>> retiredInstruments_ {};
+    std::vector<std::pair<uint64_t, std::shared_ptr<FxChain>>> retiredFxChains_ {};
     std::array<Meter, kMaxChannels> channelMeters_ {};
     Meter masterMeter_ {};
 

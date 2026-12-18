@@ -585,12 +585,17 @@ void Engine::setChannelCount(int n) {
 void Engine::setChannelInstrument(int ch, std::shared_ptr<Instrument> inst) {
     if (ch < 0 || ch >= kMaxChannels) return;
     if (inst) inst->prepare(sampleRate_, maxBlock_);
-    instruments_[(size_t) ch].store(std::move(inst));
-    if (!fx_[(size_t) ch].load()) {
+    auto oldInst = instrumentOwners_[(size_t) ch];
+    instrumentOwners_[(size_t) ch] = std::move(inst);
+    instruments_[(size_t) ch].store(instrumentOwners_[(size_t) ch].get(), std::memory_order_release);
+    if (oldInst) retireInstrument(std::move(oldInst));   // F7: alte Instanz nicht im RT-Thread zerstören
+    if (!fxOwners_[(size_t) ch]) {
         auto chain = std::make_shared<FxChain>();
         chain->prepare(sampleRate_, maxBlock_);
-        fx_[(size_t) ch].store(chain);
+        fxOwners_[(size_t) ch] = chain;
+        fx_[(size_t) ch].store(chain.get(), std::memory_order_release);
     }
+    drainRetired();
 }
 
 void Engine::loadSynth(int ch, int preset) {
@@ -619,17 +624,17 @@ bool Engine::loadSampler(int ch, const std::string& wavPath, std::string& err) {
 
 Instrument* Engine::instrument(int ch) const {
     if (ch < 0 || ch >= kMaxChannels) return nullptr;
-    auto p = instruments_[(size_t) ch].load();
-    return p.get();
+    return instruments_[(size_t) ch].load(std::memory_order_acquire);
 }
 
 void Engine::setFx(int ch, int slot, FxKind kind, const FxParams& p) {
     if (ch < 0 || ch >= kMaxChannels) return;
-    auto chain = fx_[(size_t) ch].load();
+    auto chain = fxOwners_[(size_t) ch];
     if (!chain) {
         chain = std::make_shared<FxChain>();
         chain->prepare(sampleRate_, maxBlock_);
-        fx_[(size_t) ch].store(chain);
+        fxOwners_[(size_t) ch] = chain;
+        fx_[(size_t) ch].store(chain.get(), std::memory_order_release);
     }
     chain->setSlot(slot, kind, p);
     channels_[(size_t) ch].fx[(size_t) slot] = p;
@@ -637,8 +642,7 @@ void Engine::setFx(int ch, int slot, FxKind kind, const FxParams& p) {
 
 FxChain* Engine::fxChain(int ch) const {
     if (ch < 0 || ch >= kMaxChannels) return nullptr;
-    auto p = fx_[(size_t) ch].load();
-    return p.get();
+    return fx_[(size_t) ch].load(std::memory_order_acquire);
 }
 
 void Engine::queueMidi(int /*channel*/, const MidiEventOut& ev) {
@@ -841,6 +845,37 @@ void Engine::process(float* outL, float* outR, int numSamples) {
         sampleClock_ += n;
         done += n;
     }
+    gcEpoch_.store(gcEpoch_.load(std::memory_order_relaxed) + 1, std::memory_order_release); // F7: Epoche pro Block
+}
+
+void Engine::retireSnapshot(std::shared_ptr<const Snapshot> snap) {
+    retiredSnapshots_.push_back({gcEpoch_.load(std::memory_order_acquire), std::move(snap)});
+}
+
+void Engine::retireInstrument(std::shared_ptr<Instrument> inst) {
+    retiredInstruments_.push_back({gcEpoch_.load(std::memory_order_acquire), std::move(inst)});
+}
+
+void Engine::retireFxChain(std::shared_ptr<FxChain> fx) {
+    retiredFxChains_.push_back({gcEpoch_.load(std::memory_order_acquire), std::move(fx)});
+}
+
+void Engine::drainRetired() {
+    const uint64_t cur = gcEpoch_.load(std::memory_order_acquire);
+    auto drain = [&](auto& vec) {
+        size_t w = 0;
+        for (size_t i = 0; i < vec.size(); ++i) {
+            if (vec[i].first < cur) {
+                vec[i].second.reset();   // zerstört auf UI/non-RT-Thread
+            } else {
+                vec[w++] = std::move(vec[i]);
+            }
+        }
+        vec.resize(w);
+    };
+    drain(retiredSnapshots_);
+    drain(retiredInstruments_);
+    drain(retiredFxChains_);
 }
 
 std::vector<float> Engine::renderOffline(double seconds, bool fromStart) {
