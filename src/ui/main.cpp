@@ -2046,6 +2046,7 @@ int main(int argc, char** argv) {
 
     bool quit = false;
     while (!quit) {
+        app.windows.pumpNativeEvents();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             // Route floating-editor events through the native window manager.
@@ -2057,6 +2058,7 @@ int main(int argc, char** argv) {
                         app.closeVstEditor(owner);
                         handledEditor = true;
                     } else if (ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                        app.windows.resizeVstEditorWindow(owner, ev.window.data1, ev.window.data2);
                         if (VstInstrument* vi = app.vstFor(owner))
                             if (vi->vst()) vi->vst()->updateEditorSize(ev.window.data1, ev.window.data2);
                     }
@@ -2140,7 +2142,10 @@ int main(int argc, char** argv) {
             for (auto& [ch, sz] : pending) {
                 SDL_Window* editorWindow = app.windows.findVstEditorWindow(ch);
                 if (editorWindow) {
-                    SDL_SetWindowSize(editorWindow, std::clamp(sz.first, 160, 2000), std::clamp(sz.second, 120, 1400));
+                    const int width = std::clamp(sz.first, 160, 2000);
+                    const int height = std::clamp(sz.second, 120, 1400);
+                    SDL_SetWindowSize(editorWindow, width, height);
+                    app.windows.resizeVstEditorWindow(ch, width, height);
                     if (VstInstrument* vi = app.vstFor(ch))
                         if (vi->vst()) vi->vst()->updateEditorSize(sz.first, sz.second);
                 }
