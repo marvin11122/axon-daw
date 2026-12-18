@@ -14,7 +14,9 @@ public:
 
     void prepare(double sampleRate, int maxBlock) override {
         (void) sampleRate;
-        (void) maxBlock;
+        // Pre-allocate so per-block noteOn/note_off push_backs never allocate
+        // on the audio thread (F3: RT allocation fix).
+        pending_.reserve((size_t) std::max(maxBlock, 128));
     }
     void reset() override { pending_.clear(); }
     void noteOn(int pitch, float velocity) override {

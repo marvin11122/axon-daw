@@ -490,6 +490,9 @@ std::unique_ptr<Instance> Instance::create(const PluginInfo& info, double sample
     im.info = info;
     im.sampleRate = sampleRate;
     im.maxBlock = std::max(64, maxBlock);
+    // Pre-allocate the VST3 event buffer once at startup so Instance::process
+    // never reallocates in the audio callback (F3: RT allocation fix).
+    im.events.events.reserve((size_t) std::max(im.maxBlock, 128));
 
     if (!im.module.open(info.binary, err)) return nullptr;
 
@@ -594,8 +597,12 @@ bool Instance::process(float* l, float* r, int n, const Event* eventsIn, int num
     if (n <= 0 || n > im.maxBlock) return false;
 
     im.events.events.clear();
-    im.events.events.reserve((size_t) numEvents);
-    for (int i = 0; i < numEvents; ++i) {
+    // Capacity pre-reserved in Instance::create(); no reserve() here to avoid
+    // RT heap allocation. Cap event count at capacity for determinism.
+    const int evCap = (int) im.events.events.capacity();
+    int evCount = numEvents;
+    if (evCount > evCap) evCount = evCap;
+    for (int i = 0; i < evCount; ++i) {
         const Event& e = eventsIn[i];
         Steinberg::Vst::Event ev {};
         ev.busIndex = 0;
