@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <mutex>
 #include <vector>
 
 #include "pluginterfaces/base/funknown.h"
@@ -378,9 +377,9 @@ struct Instance::Impl {
     Ref<HostApplication> hostApp;
     Ref<MemStream> stateStream;
     EventList events;
-    ParamChanges changes;
-    ParamQueue pendingParams;      // UI -> audio queue (mutex protected)
-    std::mutex pendingMutex;
+    ParamChanges changes_[2];            // double-buffered UI->audio param changes
+    std::atomic<size_t> changesWriteIdx { 0 };  // UI (producer) commits here
+    std::atomic<size_t> changesReadIdx  { 0 };  // audio (consumer) consumes here
 
     struct Handler final : Steinberg::Vst::IComponentHandler {
         Impl* owner = nullptr;
@@ -424,10 +423,15 @@ struct Instance::Impl {
     std::function<void(int, int)> onResizeRequest;
 
     void onEdit(Steinberg::Vst::ParamID id, double value) {
-        std::lock_guard<std::mutex> lock(pendingMutex);
-        pendingParams.id = id;
+        const size_t wi = changesWriteIdx.load(std::memory_order_relaxed) % 2;
+        auto& q = changes_[wi];
+        q.queues.clear();
+        ParamQueue pq;
+        pq.id = id;
         int32 idx = 0;
-        pendingParams.addPoint(0, value, idx);
+        pq.addPoint(0, value, idx);
+        q.queues.push_back(std::move(pq));
+        changesWriteIdx.store((wi + 1) % 2, std::memory_order_release);
         if (controller) controller->setParamNormalized(id, value);
         for (size_t i = 0; i < params.size(); ++i)
             if (params[i].id == id) paramCache[i].store(value, std::memory_order_relaxed);
@@ -617,14 +621,13 @@ bool Instance::process(float* l, float* r, int n, const Event* eventsIn, int num
         im.events.events.push_back(ev);
     }
 
-    // Drain queued parameter edits into a fresh change list.
-    im.changes.queues.clear();
-    {
-        std::lock_guard<std::mutex> lock(im.pendingMutex);
-        if (!im.pendingParams.points.empty()) {
-            im.changes.queues.push_back(im.pendingParams);
-            im.pendingParams.points.clear();
-        }
+    // Lock-free SPSC: consume UI-committed param changes (UI = producer,
+    // audio = consumer). No mutex in the RT path.
+    Steinberg::Vst::IParameterChanges* paramChanges = nullptr;
+    const size_t ri = im.changesReadIdx.load(std::memory_order_relaxed) % 2;
+    if (im.changesWriteIdx.load(std::memory_order_acquire) != ri) {
+        paramChanges = &im.changes_[ri];
+        im.changesReadIdx.store((ri + 1) % 2, std::memory_order_release);
     }
 
     Steinberg::Vst::ProcessData data {};
@@ -634,7 +637,7 @@ bool Instance::process(float* l, float* r, int n, const Event* eventsIn, int num
     data.numInputs = 0;
     data.numOutputs = 1;
     data.inputEvents = &im.events;
-    data.inputParameterChanges = im.changes.queues.empty() ? nullptr : &im.changes;
+    data.inputParameterChanges = paramChanges;
 
     Steinberg::Vst::AudioBusBuffers out {};
     out.numChannels = 2;
@@ -673,13 +676,15 @@ void Instance::setParam(uint32_t id, double normalized) {
     if (!im.controller) return;
     const double v = std::clamp(normalized, 0.0, 1.0);
     im.controller->setParamNormalized(id, v);
-    {
-        std::lock_guard<std::mutex> lock(im.pendingMutex);
-        im.pendingParams.id = id;
-        int32 idx = 0;
-        im.pendingParams.points.clear();
-        im.pendingParams.addPoint(0, v, idx);
-    }
+    const size_t wi = im.changesWriteIdx.load(std::memory_order_relaxed) % 2;
+    auto& q = im.changes_[wi];
+    q.queues.clear();
+    ParamQueue pq;
+    pq.id = id;
+    int32 idx = 0;
+    pq.addPoint(0, v, idx);
+    q.queues.push_back(std::move(pq));
+    im.changesWriteIdx.store((wi + 1) % 2, std::memory_order_release);
     for (size_t i = 0; i < im.params.size(); ++i)
         if (im.params[i].id == id) im.paramCache[i].store(v, std::memory_order_relaxed);
 }
