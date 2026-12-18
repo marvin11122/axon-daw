@@ -44,6 +44,7 @@ if(AXON_BUILD_UI)
   pkg_check_modules(SDL2 IMPORTED_TARGET sdl2)
   if(SDL2_FOUND)
     find_package(OpenGL REQUIRED)
+    find_package(X11 REQUIRED)
     add_library(axon_imgui STATIC
       third_party/imgui/imgui.cpp
       third_party/imgui/imgui_draw.cpp
@@ -81,7 +82,7 @@ if(AXON_BUILD_UI)
 
     add_executable(axon src/ui/main.cpp src/ui/window_manager.cpp)
     target_compile_definitions(axon PRIVATE INIT_CLASS_IID=1)
-    target_link_libraries(axon PRIVATE axon_core axon_vst3 axon_imgui Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(axon PRIVATE axon_core axon_vst3 axon_imgui X11::X11 Threads::Threads ${CMAKE_DL_LIBS})
     target_compile_options(axon PRIVATE ${AXON_WARNINGS} $<$<CONFIG:Release>:${AXON_RELEASE_FLAGS}>)
     target_include_directories(axon PRIVATE src/core src/ui)
     message(STATUS "GUI: enabled (SDL2 ${SDL2_VERSION})")
