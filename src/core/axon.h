@@ -214,6 +214,11 @@ private:
     std::array<Slot, kMaxFxSlots> slots_ {};
     double sr_ = 48000.0;
     FastRng rng_ {};
+    // Pre-allocated scratch for wet/dry crossfade. Avoids heap allocation in
+    // the audio callback (RT-safe). Sized to kMaxBlockSize; Engine caps every
+    // process() block at kMaxBlockSize, so n never exceeds this capacity.
+    std::array<float, kMaxBlockSize> dryL_ {};
+    std::array<float, kMaxBlockSize> dryR_ {};
 };
 
 // --------------------------------------------------------------- channels ---
