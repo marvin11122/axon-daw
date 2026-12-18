@@ -240,6 +240,9 @@ struct App {
             std::lock_guard<std::mutex> lk(resizeMutex);
             pendingResizes[ch] = { w, h };
         };
+        // The window manager holds the current instance pointer until detach.
+        // Close that editor before replacing the channel instrument.
+        closeVstEditor(ch);
         auto vi = std::make_shared<VstInstrument>(std::move(inst), info.name);
         engine.setChannelInstrument(ch, vi);
         ChannelState& cs = engine.channel(ch);
